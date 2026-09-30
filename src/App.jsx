@@ -799,6 +799,142 @@ function scaleNumericString(str, ratio) {
   return String(Number((n * ratio).toPrecision(12)));
 }
 
+// ---------- Tab 5: thin-film conductivity from THz transmission ----------
+// Thin-film (Tinkham) analysis of sample/reference transmission, main pulse only.
+// Physics sign convention: fields ~ e^{-iωt}, so a Drude metal has σ2 > 0. The FFT used here
+// (mathjs, kernel e^{-iωt} with t as the sample index) returns the complex conjugate of that
+// convention, so the measured ratio is conjugated before the formulas are applied.
+const Z0_OHM = 376.730313668; // impedance of free space
+const C_UM_PER_PS = 299.792458; // speed of light in µm/ps
+
+// Approximate THz refractive indices of common substrates (check literature for your wafer).
+const SUBSTRATE_PRESETS = [
+  { label: 'High-resistivity Si (≈3.42)', n: 3.418 },
+  { label: 'GaAs, semi-insulating (≈3.59)', n: 3.59 },
+  { label: 'Sapphire, c-cut (≈3.07)', n: 3.07 },
+  { label: 'MgO (≈3.13)', n: 3.13 },
+  { label: 'Crystalline quartz, z-cut (≈2.11)', n: 2.11 },
+  { label: 'Fused silica (≈1.95)', n: 1.95 },
+];
+
+// Tick labels with just enough decimals for the tick spacing; scientific for extreme ranges.
+function makeStepTickFormatter(ticks) {
+  const step = Array.isArray(ticks) && ticks.length >= 2 ? Math.abs(ticks[1] - ticks[0]) : 0;
+  if (!(step > 0) || step < 1e-4 || step >= 1e5) return (v) => (v === 0 ? '0' : v.toExponential(2));
+  const decimals = Math.min(6, Math.max(0, Math.ceil(-Math.log10(step) - 1e-9)));
+  return (v) => v.toFixed(decimals);
+}
+
+// Resamples two traces onto one shared uniform time grid, limited to where both exist and
+// (optionally) to a user time gate. A shared grid with a shared time origin is essential:
+// the phase of the transmission encodes the sample-vs-reference delay.
+function resampleOnCommonGrid(a, b, gateStart, gateEnd) {
+  const A = ascendingTrace(a.time, a.amplitude);
+  const B = ascendingTrace(b.time, b.amplitude);
+  let lo = Math.max(A.time[0], B.time[0]);
+  let hi = Math.min(A.time[A.time.length - 1], B.time[B.time.length - 1]);
+  if (Number.isFinite(gateStart)) lo = Math.max(lo, gateStart);
+  if (Number.isFinite(gateEnd)) hi = Math.min(hi, gateEnd);
+  const dt = Math.min(estimateDt(A.time), estimateDt(B.time));
+  if (!(hi > lo) || !(dt > 0)) return null;
+  const count = Math.min(65536, Math.floor((hi - lo) / dt + 1e-9) + 1);
+  if (count < 16) return null;
+  const grid = Array.from({ length: count }, (_, i) => lo + i * dt);
+  const ya = interpolateSeries(A.time, A.amplitude, grid).map((v) => (typeof v === 'number' ? v : 0));
+  const yb = interpolateSeries(B.time, B.amplitude, grid).map((v) => (typeof v === 'number' ? v : 0));
+  return { grid, ya, yb, lo, hi };
+}
+
+// Returns sheet conductance σ_s = σ1 + iσ2 (in S) per frequency, plus the complex transmission.
+// refType 'substrate': reference is the bare substrate; deltaLUm = sample substrate − reference substrate.
+// refType 'air':       reference is an empty beam path; subThicknessUm and nSub remove the substrate.
+function extractConductivity(p) {
+  const { sample, reference, refType, nSub, subThicknessUm, deltaLUm, gateStart, gateEnd, zeroPadFactor, timeUnit, shadeThresholdDB } = p;
+  if (!(nSub >= 1)) return { error: 'Enter a substrate refractive index ≥ 1.' };
+  if (refType === 'air' && !(subThicknessUm > 0)) return { error: 'Air reference needs the substrate thickness.' };
+  const rs = resampleOnCommonGrid(sample, reference, gateStart, gateEnd);
+  if (!rs) return { error: 'Sample and reference do not overlap enough in time (check the time gate).' };
+
+  const opts = { windowType: 'none', zeroPadFactor: Math.max(1, zeroPadFactor || 1), timeUnit };
+  const S = computeFFT(rs.grid, rs.ya, opts);
+  const R = computeFFT(rs.grid, rs.yb, opts);
+  const n = nSub;
+  const L = refType === 'air' ? subThicknessUm : (Number.isFinite(deltaLUm) ? deltaLUm : 0);
+
+  const refDB = toDB(R.mags);
+  const refPeakDB = Math.max(...refDB.slice(1));
+  const thr = Number.isFinite(shadeThresholdDB) ? shadeThresholdDB : 20;
+
+  const out = { freqs: [], Tre: [], Tim: [], Tmag: [], Tphase: [], sig1: [], sig2: [], unreliable: [] };
+  for (let k = 1; k < S.freqs.length; k++) {
+    const f = S.freqs[k];
+    const den = R.re[k] * R.re[k] + R.im[k] * R.im[k];
+    if (!(den > 0)) continue;
+    // FFT ratio, then conjugate into the e^{-iωt} physics convention.
+    const tRe = (S.re[k] * R.re[k] + S.im[k] * R.im[k]) / den;
+    const tIm = -((S.im[k] * R.re[k] - S.re[k] * R.im[k]) / den);
+    const tMag2 = tRe * tRe + tIm * tIm;
+    if (!(tMag2 > 0)) continue;
+    // 1/T
+    const invRe = tRe / tMag2, invIm = -tIm / tMag2;
+    // Propagation phase through the extra (or whole) substrate: φ = (n−1)·ω·L/c, ω = 2πf.
+    const phi = (n - 1) * 2 * Math.PI * f * L / C_UM_PER_PS;
+    const eRe = Math.cos(phi), eIm = Math.sin(phi);
+    const qRe = eRe * invRe - eIm * invIm; // e^{iφ}/T
+    const qIm = eRe * invIm + eIm * invRe;
+    let s1, s2;
+    if (refType === 'air') {
+      const a = (4 * n) / (n + 1);
+      s1 = (a * qRe - (1 + n)) / Z0_OHM;
+      s2 = (a * qIm) / Z0_OHM;
+    } else {
+      s1 = ((1 + n) * (qRe - 1)) / Z0_OHM;
+      s2 = ((1 + n) * qIm) / Z0_OHM;
+    }
+    out.freqs.push(f);
+    out.Tre.push(tRe); out.Tim.push(tIm); out.Tmag.push(Math.sqrt(tMag2));
+    out.Tphase.push(Math.atan2(tIm, tRe));
+    out.sig1.push(s1); out.sig2.push(s2);
+    out.unreliable.push(refDB[k] < refPeakDB - thr);
+  }
+  if (out.freqs.length < 4) return { error: 'Not enough frequency points — widen the time gate.' };
+  out.Tphase = unwrapPhase(out.Tphase);
+  out.gate = [rs.lo, rs.hi];
+  return out;
+}
+
+// Substrate index from the main-pulse delay between a bare-substrate trace and an air trace:
+// n = 1 + c·Δt/L. Δt comes from the cross-correlation peak (parabolically refined), which is
+// far more robust than comparing pulse maxima.
+function estimateIndexFromDelay(substrate, air, thicknessUm, timeUnit) {
+  if (!(thicknessUm > 0)) return { error: 'Enter the substrate thickness first.' };
+  const rs = resampleOnCommonGrid(substrate, air);
+  if (!rs) return { error: 'Substrate and air traces do not overlap in time.' };
+  const { ya, yb, grid } = rs;
+  const N = grid.length;
+  const dt = grid[1] - grid[0];
+  const maxLag = Math.floor(N / 2);
+  let best = -Infinity, bestLag = 0;
+  const corr = new Map();
+  for (let lag = -maxLag; lag <= maxLag; lag++) {
+    let acc = 0;
+    const i0 = Math.max(0, lag), i1 = Math.min(N, N + lag);
+    for (let i = i0; i < i1; i++) acc += ya[i] * yb[i - lag];
+    corr.set(lag, acc);
+    if (acc > best) { best = acc; bestLag = lag; }
+  }
+  let frac = 0;
+  if (corr.has(bestLag - 1) && corr.has(bestLag + 1)) {
+    const yl = corr.get(bestLag - 1), y0 = best, yr = corr.get(bestLag + 1);
+    const d = yl - 2 * y0 + yr;
+    if (d < 0) frac = Math.max(-1, Math.min(1, 0.5 * (yl - yr) / d));
+  }
+  const delayPs = (bestLag + frac) * dt * (UNIT_TO_PS[timeUnit] ?? 1);
+  const n = 1 + (C_UM_PER_PS * delayPs) / thicknessUm;
+  if (!(delayPs > 0)) return { error: 'The substrate pulse does not arrive after the air pulse — check the selected traces.' };
+  return { n, delayPs };
+}
+
 // ---------- Tab 4: time-domain waveform arithmetic helpers ----------
 
 const ARITH_OPS = [
@@ -1625,6 +1761,164 @@ export default function THzAnalyzer() {
     );
   };
 
+  // --- Tab 5: thin-film conductivity from transmission ---
+  // Numeric inputs are stored as strings so fields can be typed freely; they are parsed in the memo.
+  const [condCards, setCondCards] = useState([]);
+  const [condCompareIds, setCondCompareIds] = useState([]);
+  const [condCompareUnit, setCondCompareUnit] = useState('sheet'); // 'sheet' | 'bulk'
+  const [condIndexStatus, setCondIndexStatus] = useState({}); // { [cardId]: message }
+  const COND_COMPARE_ID = 'cond__compare';
+
+  const newCondCard = (prevLen, overrides = {}) => ({
+    id: `cond_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+    name: `Film ${prevLen + 1}`,
+    sampleId: '', refId: '', refType: 'substrate',
+    nSub: '3.418', subThicknessUm: '500', deltaLUm: '0', filmThicknessNm: '',
+    gateStart: '', gateEnd: '', shadeThresholdDB: '20',
+    outUnit: 'sheet', showTransmission: false,
+    idxSubId: '', idxAirId: '',
+    color: COLORS[prevLen % COLORS.length],
+    ...overrides,
+  });
+  const addCondCard = () => setCondCards((prev) => [...prev, newCondCard(prev.length)]);
+  // Duplicate keeps the substrate/reference settings, so the next film in a series is quick to set up.
+  const duplicateCondCard = (card) => setCondCards((prev) => {
+    const { id, name, color, sampleId, ...rest } = card;
+    return [...prev, newCondCard(prev.length, { ...rest, name: `${name} (copy)` })];
+  });
+  const removeCondCard = (id) => {
+    [id, `${id}__T`].forEach((cid) => {
+      delete convChartRefsRef.current[cid];
+      delete convPanRefsRef.current[cid];
+      delete convYScaleRefsRef.current[cid];
+    });
+    const drop = (prev) => { const next = { ...prev }; delete next[id]; delete next[`${id}__T`]; return next; };
+    setConvXDomains(drop); setConvYDomains(drop); setConvModes(drop); setConvSels(drop);
+    setCondCompareIds((prev) => prev.filter((x) => x !== id));
+    setCondCards((prev) => prev.filter((c) => c.id !== id));
+  };
+  const updateCondCard = (id, patch) => setCondCards((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+
+  const numOrNaN = (v) => (typeof v === 'string' && v.trim() === '' ? NaN : Number(v));
+
+  // Conversion from sheet conductance (S) to the displayed unit. Returns null if not possible.
+  const condScale = (unit, filmThicknessNm) => {
+    if (unit === 'sheet') return { factor: 1e3, label: 'mS', title: 'Sheet conductance' };
+    const d = numOrNaN(filmThicknessNm);
+    if (!(d > 0)) return null;
+    return { factor: 1 / (d * 1e-7), label: 'S/cm', title: 'Conductivity' }; // d in nm → cm
+  };
+
+  const condResults = useMemo(() => condCards.map((card) => {
+    if (!card.sampleId || !card.refId) return { ...card, error: 'Select both the sample and the reference.' };
+    const sample = datasets.find((d) => d.id === card.sampleId);
+    const reference = datasets.find((d) => d.id === card.refId);
+    if (!sample || !reference) return { ...card, error: 'A selected dataset was removed — reselect.' };
+    const res = extractConductivity({
+      sample, reference,
+      refType: card.refType,
+      nSub: numOrNaN(card.nSub),
+      subThicknessUm: numOrNaN(card.subThicknessUm),
+      deltaLUm: numOrNaN(card.deltaLUm) || 0,
+      gateStart: numOrNaN(card.gateStart), gateEnd: numOrNaN(card.gateEnd),
+      zeroPadFactor: Number(zeroPadFactor) || 1, timeUnit,
+      shadeThresholdDB: numOrNaN(card.shadeThresholdDB),
+    });
+    if (res.error) return { ...card, error: res.error };
+    const scale = condScale(card.outUnit, card.filmThicknessNm);
+    if (!scale) return { ...card, error: 'Enter the film thickness to show bulk conductivity (S/cm), or switch to sheet conductance.' };
+    const s1 = res.sig1.map((v) => v * scale.factor);
+    const s2 = res.sig2.map((v) => v * scale.factor);
+    const stride = Math.max(1, Math.floor(res.freqs.length / 1500));
+    const chartData = [];
+    const tChartData = [];
+    for (let i = 0; i < res.freqs.length; i += stride) {
+      chartData.push({ x: res.freqs[i], s1: s1[i], s2: s2[i] });
+      tChartData.push({ x: res.freqs[i], y: res.Tmag[i] });
+    }
+    // Default view: the band where the reference is strong enough (≥ shade threshold).
+    const reliableIdx = res.unreliable.map((u, i) => (u ? -1 : i)).filter((i) => i >= 0);
+    const autoX = reliableIdx.length > 1
+      ? [res.freqs[reliableIdx[0]], res.freqs[reliableIdx[reliableIdx.length - 1]]]
+      : [0, res.freqs[res.freqs.length - 1]];
+    const inX = (i) => res.freqs[i] >= autoX[0] && res.freqs[i] <= autoX[1] && !res.unreliable[i];
+    const autoY = paddedRange([s1.filter((_, i) => inX(i)), s2.filter((_, i) => inX(i))]);
+    const autoTY = paddedRange([res.Tmag.filter((_, i) => inX(i))]);
+    const nS = numOrNaN(card.nSub), Ls = numOrNaN(card.subThicknessUm);
+    const echoPs = nS >= 1 && Ls > 0 ? (2 * nS * Ls) / C_UM_PER_PS : null;
+    return {
+      ...card, ...res, s1, s2, scale, chartData, tChartData, autoX, autoY, autoTY, echoPs,
+      unreliableSpans: findTrueSpans(res.freqs, res.unreliable),
+      sampleName: sample.name, refName: reference.name, error: null,
+    };
+  }), [condCards, datasets, zeroPadFactor, timeUnit]);
+
+  const condColorFor = (id) => {
+    const idx = condResults.findIndex((r) => r.id === id);
+    const card = idx !== -1 ? condResults[idx] : null;
+    if (card && /^#[0-9a-fA-F]{6}$/.test(card.color)) return card.color;
+    return COLORS[Math.max(0, idx) % COLORS.length];
+  };
+
+  const runIndexEstimate = (card) => {
+    const sub = datasets.find((d) => d.id === card.idxSubId);
+    const air = datasets.find((d) => d.id === card.idxAirId);
+    if (!sub || !air) { setCondIndexStatus((p) => ({ ...p, [card.id]: 'Select a bare-substrate trace and an air trace.' })); return; }
+    const est = estimateIndexFromDelay(sub, air, numOrNaN(card.subThicknessUm), timeUnit);
+    if (est.error) { setCondIndexStatus((p) => ({ ...p, [card.id]: est.error })); return; }
+    updateCondCard(card.id, { nSub: est.n.toFixed(4) });
+    setCondIndexStatus((p) => ({ ...p, [card.id]: `n = ${est.n.toFixed(4)} from a ${est.delayPs.toFixed(3)} ps delay (group index; assumes little dispersion).` }));
+  };
+
+  const exportCondCsv = (r) => {
+    if (!r || r.error) { addError('Nothing to export for this card yet.'); return; }
+    const d = numOrNaN(r.filmThicknessNm);
+    const bulk = d > 0 ? 1 / (d * 1e-7) : null;
+    const header = ['Frequency (THz)', 'Re T', 'Im T', '|T|', 'Phase T (rad)', 'sigma1 sheet (S)', 'sigma2 sheet (S)'];
+    if (bulk) header.push('sigma1 (S/cm)', 'sigma2 (S/cm)');
+    header.push('Reliable (1=yes)');
+    const rows = [header];
+    for (let i = 0; i < r.freqs.length; i++) {
+      const row = [r.freqs[i], r.Tre[i], r.Tim[i], r.Tmag[i], r.Tphase[i], r.sig1[i], r.sig2[i]].map((v) => roundSig(v));
+      if (bulk) row.push(roundSig(r.sig1[i] * bulk), roundSig(r.sig2[i] * bulk));
+      row.push(r.unreliable[i] ? 0 : 1);
+      rows.push(row);
+    }
+    const safeName = (r.name || 'conductivity').replace(/[^a-z0-9_-]+/gi, '_');
+    saveFile(new Blob([Papa.unparse(rows)], { type: 'text/csv;charset=utf-8' }), `${safeName}.csv`, 'CSV file', 'text/csv', ['.csv']);
+  };
+
+  // Compare chart: every selected card converted to one shared unit.
+  const condCompareEntries = condResults
+    .filter((r) => condCompareIds.includes(r.id) && !r.error)
+    .map((r) => {
+      const sc = condScale(condCompareUnit, r.filmThicknessNm);
+      if (!sc) return { ...r, skipped: true };
+      const stride = Math.max(1, Math.floor(r.freqs.length / 1500));
+      const data = [];
+      for (let i = 0; i < r.freqs.length; i += stride) {
+        if (!r.unreliable[i]) data.push({ x: r.freqs[i], s1: r.sig1[i] * sc.factor, s2: r.sig2[i] * sc.factor });
+      }
+      return { ...r, cmpScale: sc, cmpData: data };
+    });
+  const toggleCondCompare = (id) => setCondCompareIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+
+  const exportCondCompareCsv = () => {
+    const entries = condCompareEntries.filter((e) => !e.skipped);
+    if (!entries.length) { addError('Select at least one result to export.'); return; }
+    const unit = entries[0].cmpScale.label;
+    const lo = Math.max(...entries.map((e) => e.autoX[0]));
+    const hi = Math.min(...entries.map((e) => e.autoX[1]));
+    if (!(hi > lo)) { addError('The selected results have no common reliable frequency range.'); return; }
+    const series = [];
+    const header = ['Frequency (THz)'];
+    entries.forEach((e) => {
+      header.push(`${e.name} sigma1 (${unit})`, `${e.name} sigma2 (${unit})`);
+      series.push({ xs: e.freqs, ys: e.sig1.map((v) => v * e.cmpScale.factor) }, { xs: e.freqs, ys: e.sig2.map((v) => v * e.cmpScale.factor) });
+    });
+    exportCsvGrid(header, buildLinGrid(lo, hi, 1000), series, 'thz_conductivity_compare.csv');
+  };
+
   const addError = (msg) => setErrors((prev) => [...prev, msg]);
   const dismissError = (i) => setErrors((prev) => prev.filter((_, idx) => idx !== i));
 
@@ -1777,6 +2071,17 @@ export default function THzAnalyzer() {
           sourceA: resolveRef(c.sourceAId), sourceB: resolveRef(c.sourceBId),
         };
       }),
+      // Tab 5: dataset references stored as indices (ids are regenerated on load).
+      conductivity: condCards.map((c) => {
+        const idx = (id) => { const i = datasets.findIndex((d) => d.id === id); return i === -1 ? null : i; };
+        return {
+          name: c.name, color: c.color, refType: c.refType,
+          nSub: c.nSub, subThicknessUm: c.subThicknessUm, deltaLUm: c.deltaLUm, filmThicknessNm: c.filmThicknessNm,
+          gateStart: c.gateStart, gateEnd: c.gateEnd, shadeThresholdDB: c.shadeThresholdDB,
+          outUnit: c.outUnit, showTransmission: !!c.showTransmission,
+          sample: idx(c.sampleId), reference: idx(c.refId), idxSub: idx(c.idxSubId), idxAir: idx(c.idxAirId),
+        };
+      }),
     };
     const json = JSON.stringify(session);
     saveFile(new Blob([json], { type: 'application/json' }), `${name}.json`, 'JSON session file', 'application/json', ['.json']);
@@ -1879,6 +2184,24 @@ export default function THzAnalyzer() {
           sourceBId: resolveArithRef(c.sourceB),
           color: /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : COLORS[i % COLORS.length],
           showInputs: c.showInputs !== false,
+        })));
+
+        // Tab 5 cards (absent in older sessions → start empty).
+        const condSaved = Array.isArray(session.conductivity) ? session.conductivity : [];
+        const dsId = (i) => (Number.isInteger(i) && restored[i] ? restored[i].id : '');
+        const str = (v, dflt) => (typeof v === 'string' ? v : (Number.isFinite(v) ? String(v) : dflt));
+        setCondCompareIds([]);
+        setCondIndexStatus({});
+        setCondCards(condSaved.map((c, i) => ({
+          id: `cond_${Date.now()}_${i}_${Math.random().toString(36).slice(2)}`,
+          name: c.name || `Film ${i + 1}`,
+          color: /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : COLORS[i % COLORS.length],
+          refType: c.refType === 'air' ? 'air' : 'substrate',
+          nSub: str(c.nSub, '3.418'), subThicknessUm: str(c.subThicknessUm, '500'), deltaLUm: str(c.deltaLUm, '0'),
+          filmThicknessNm: str(c.filmThicknessNm, ''), gateStart: str(c.gateStart, ''), gateEnd: str(c.gateEnd, ''),
+          shadeThresholdDB: str(c.shadeThresholdDB, '20'),
+          outUnit: c.outUnit === 'bulk' ? 'bulk' : 'sheet', showTransmission: !!c.showTransmission,
+          sampleId: dsId(c.sample), refId: dsId(c.reference), idxSubId: dsId(c.idxSub), idxAirId: dsId(c.idxAir),
         })));
 
         const derivedName = (typeof session.name === 'string' && session.name.trim())
@@ -2128,6 +2451,12 @@ export default function THzAnalyzer() {
           className={`text-sm px-4 py-2 rounded-t border border-b-0 -mb-px transition ${activeTab === 'arithmetic' ? 'bg-white border-slate-400 text-slate-900 font-medium' : 'border-transparent text-slate-600 hover:text-slate-900'}`}
         >
           Waveform Math
+        </button>
+        <button
+          onClick={() => setActiveTab('conductivity')}
+          className={`text-sm px-4 py-2 rounded-t border border-b-0 -mb-px transition ${activeTab === 'conductivity' ? 'bg-white border-slate-400 text-slate-900 font-medium' : 'border-transparent text-slate-600 hover:text-slate-900'}`}
+        >
+          Conductivity
         </button>
       </div>
 
@@ -3712,6 +4041,381 @@ export default function THzAnalyzer() {
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
+                  </>
+                )}
+              </>
+            );
+          })()}
+        </div>
+      </div>
+      )}
+
+      {activeTab === 'conductivity' && (
+      <div className="p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <p className="text-xs uppercase tracking-wide text-slate-600 font-mono">Thin-film conductivity from THz transmission</p>
+          <button
+            onClick={addCondCard}
+            className="flex items-center gap-1.5 text-xs bg-slate-200 border border-slate-600 text-slate-900 rounded px-3 py-1.5 hover:bg-slate-300 transition"
+          >
+            <Sparkles size={12} /> Add new analysis
+          </button>
+        </div>
+
+        {condResults.length === 0 && (
+          <div className="text-xs text-slate-600 space-y-1">
+            <p>No analyses yet. Click "Add new analysis," then pick a sample trace (film on substrate) and a reference trace from TDS &amp; FFT.</p>
+            <p>The film's complex conductivity σ = σ<sub>1</sub> + iσ<sub>2</sub> is extracted with the thin-film (Tinkham) formula, using the main THz pulse. Uses the e<sup>−iωt</sup> convention, so a Drude metal shows σ<sub>2</sub> &gt; 0. Valid when the film is much thinner than the THz wavelength and its skin depth.</p>
+          </div>
+        )}
+
+        {condResults.map((card, index) => {
+          const color = /^#[0-9a-fA-F]{6}$/.test(card.color) ? card.color : COLORS[index % COLORS.length];
+          const isAir = card.refType === 'air';
+          const field = 'w-full bg-white border border-slate-400 rounded px-1.5 py-1 text-slate-800';
+          const dsSelect = (value, key, placeholder = '— select —') => (
+            <select value={value} onChange={(e) => updateCondCard(card.id, { [key]: e.target.value })} className="w-full bg-white border border-slate-400 rounded px-2 py-1.5 text-slate-800">
+              <option value="">{placeholder}</option>
+              {datasets.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+            </select>
+          );
+          const numField = (label, key, placeholder, hint) => (
+            <label className="space-y-1" title={hint}>
+              <span className="text-slate-900 block">{label}</span>
+              <input value={card[key]} placeholder={placeholder} onChange={(e) => updateCondCard(card.id, { [key]: e.target.value })} className={field} />
+            </label>
+          );
+          const ok = !card.error;
+          const xEff = ok ? (validDomain(convXDomains[card.id]) || card.autoX) : [0, 1];
+          const yEff = ok ? (validDomain(convYDomains[card.id]) || card.autoY) : [0, 1];
+          const tId = `${card.id}__T`;
+          const txEff = ok ? (validDomain(convXDomains[tId]) || card.autoX) : [0, 1];
+          const tyEff = ok ? (validDomain(convYDomains[tId]) || card.autoTY) : [0, 1];
+          const mode = getConvMode(card.id), sel = getConvSel(card.id);
+          const tMode = getConvMode(tId), tSel = getConvSel(tId);
+          const yTicks = niceTicks(yEff[0], yEff[1]);
+          const tyTicks = niceTicks(tyEff[0], tyEff[1]);
+          const unitLabel = ok ? card.scale.label : '';
+          const legendItems = [{ name: `${card.name} σ₁`, color }, { name: `${card.name} σ₂`, color: '#64748b' }];
+          const safeName = (card.name || 'conductivity').replace(/[^a-z0-9_-]+/gi, '_');
+          const btn = 'flex items-center gap-1 text-xs text-slate-800 hover:text-slate-900 border border-slate-400 rounded px-2 py-1 hover:border-slate-500 hover:bg-slate-100 transition';
+          const modeBtn = (active) => `flex items-center gap-1 text-xs border rounded px-2 py-1 transition ${active ? 'bg-slate-200 border-slate-600 text-slate-900' : 'text-slate-800 border-slate-400 hover:border-slate-500 hover:bg-slate-100'}`;
+          const viewButtons = (id, m) => (
+            <>
+              <button onClick={() => setConvModes((prev) => ({ ...prev, [id]: 'zoom' }))} title="Drag to zoom into a region" className={modeBtn(m === 'zoom')}><ZoomIn size={12} /> Zoom</button>
+              <button onClick={() => setConvModes((prev) => ({ ...prev, [id]: 'pan' }))} title="Drag to shift the view" className={modeBtn(m === 'pan')}><Move size={12} /> Pan</button>
+              <button onClick={() => resetConvView(id)} title="Reset to full view" className={btn}><RotateCcw size={12} /> Reset</button>
+            </>
+          );
+          const rangeFields = (id, xD, yD, yUnit) => (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2 text-xs">
+              {[['X min (THz)', 'x', 0], ['X max (THz)', 'x', 1], [`Y min (${yUnit})`, 'y', 0], [`Y max (${yUnit})`, 'y', 1]].map(([label, axis, i]) => {
+                const dom = axis === 'x' ? xD : yD;
+                const setter = axis === 'x' ? setConvXDomains : setConvYDomains;
+                return (
+                  <label key={label} className="space-y-1">
+                    <span className="text-slate-900 block">{label}</span>
+                    <NumberRangeField
+                      value={roundDisp(dom[i])}
+                      onCommit={(v) => setter((prev) => ({ ...prev, [id]: i === 0 ? [v, dom[1]] : [dom[0], v] }))}
+                      className={field}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          );
+
+          return (
+            <div key={card.id} className="rounded-lg border border-slate-400 bg-white p-4 shadow-sm">
+              <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input value={card.name} onChange={(e) => updateCondCard(card.id, { name: e.target.value })} className="bg-white border border-slate-300 rounded px-2 py-1 text-sm font-semibold text-slate-900 w-48" />
+                  <input type="color" value={color} onChange={(e) => updateCondCard(card.id, { color: e.target.value })} className="w-7 h-7 rounded border border-slate-400 p-0 bg-transparent cursor-pointer flex-shrink-0" title="Pick line color" />
+                  <input
+                    value={card.color || color}
+                    onChange={(e) => updateCondCard(card.id, { color: e.target.value })}
+                    onBlur={(e) => { if (!/^#[0-9a-fA-F]{6}$/.test(e.target.value.trim())) updateCondCard(card.id, { color }); }}
+                    spellCheck={false}
+                    className="w-20 bg-white border border-slate-400 rounded px-1.5 py-1 text-xs text-slate-800 font-mono uppercase"
+                  />
+                  <button onClick={() => duplicateCondCard(card)} title="New analysis with the same reference and substrate settings" className={btn}>Duplicate settings</button>
+                </div>
+                <button onClick={() => removeCondCard(card.id)} className="text-slate-400 hover:text-red-600"><Trash2 size={14} /></button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3 text-xs">
+                <label className="space-y-1">
+                  <span className="text-slate-900 block">Sample (film on substrate)</span>
+                  {dsSelect(card.sampleId, 'sampleId')}
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-900 block">Reference</span>
+                  {dsSelect(card.refId, 'refId')}
+                </label>
+                <label className="space-y-1">
+                  <span className="text-slate-900 block">Reference type</span>
+                  <select value={card.refType} onChange={(e) => updateCondCard(card.id, { refType: e.target.value })} className="w-full bg-white border border-slate-400 rounded px-2 py-1.5 text-slate-800">
+                    <option value="substrate">Bare substrate</option>
+                    <option value="air">Air (empty beam path)</option>
+                  </select>
+                </label>
+              </div>
+
+              <p className="text-xs text-slate-500 mb-3 font-mono">
+                {isAir
+                  ? 'σ_s = [4n·e^{i(n−1)ωL/c} / ((n+1)·T) − (1+n)] / Z₀   (removes the substrate’s interfaces and delay)'
+                  : 'σ_s = (1+n)/Z₀ · [e^{i(n−1)ωΔL/c} / T − 1]   (ΔL = sample substrate − reference substrate)'}
+              </p>
+
+              <div className="rounded border border-slate-300 bg-slate-50 p-3 mb-3 text-xs space-y-2">
+                <p className="text-slate-700 font-medium">Substrate</p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-slate-900 block">Preset</span>
+                    <select value="" onChange={(e) => { if (e.target.value) updateCondCard(card.id, { nSub: e.target.value }); }} className="w-full bg-white border border-slate-400 rounded px-1.5 py-1 text-slate-800">
+                      <option value="">Choose…</option>
+                      {SUBSTRATE_PRESETS.map((p) => <option key={p.label} value={String(p.n)}>{p.label}</option>)}
+                    </select>
+                  </label>
+                  {numField('Refractive index n', 'nSub', 'e.g. 3.418', 'THz refractive index of the substrate (real; absorption neglected)')}
+                  {numField(`Thickness L (µm)${isAir ? '' : ', optional'}`, 'subThicknessUm', 'e.g. 500', isAir ? 'Required: the whole substrate is removed from an air reference' : 'Used only to predict the first substrate echo')}
+                  {!isAir && numField('ΔL, sample − ref (µm)', 'deltaLUm', '0', 'Substrate thickness difference between the sample and reference pieces. A few µm matters at THz frequencies.')}
+                </div>
+                <details className="text-slate-700">
+                  <summary className="cursor-pointer select-none">Estimate n from a bare-substrate and an air trace</summary>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2 items-end">
+                    <label className="space-y-1"><span className="text-slate-900 block">Bare substrate trace</span>{dsSelect(card.idxSubId, 'idxSubId')}</label>
+                    <label className="space-y-1"><span className="text-slate-900 block">Air trace</span>{dsSelect(card.idxAirId, 'idxAirId')}</label>
+                    <button onClick={() => runIndexEstimate(card)} className={btn + ' justify-center py-1.5'}>Estimate n (uses thickness L)</button>
+                  </div>
+                  {condIndexStatus[card.id] && <p className="mt-1 text-slate-600">{condIndexStatus[card.id]}</p>}
+                </details>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-2 text-xs">
+                {numField('Film thickness d (nm)', 'filmThicknessNm', 'optional', 'Needed only for bulk conductivity (S/cm)')}
+                <label className="space-y-1">
+                  <span className="text-slate-900 block">Show as</span>
+                  <select value={card.outUnit} onChange={(e) => updateCondCard(card.id, { outUnit: e.target.value })} className={field}>
+                    <option value="sheet">Sheet conductance (mS)</option>
+                    <option value="bulk">Conductivity (S/cm)</option>
+                  </select>
+                </label>
+                {numField(`Gate start (${timeUnit})`, 'gateStart', 'auto', 'Only this time range of both traces is used')}
+                {numField(`Gate end (${timeUnit})`, 'gateEnd', 'auto', 'Set before the first substrate echo to remove etalon oscillations')}
+                {numField('Shade below (dB)', 'shadeThresholdDB', '20', 'Frequencies where the reference is this far below its peak are shaded and excluded from auto-range')}
+              </div>
+              {ok && card.echoPs != null && (
+                <p className="text-xs text-slate-500 mb-3">
+                  First substrate echo expected ≈ {card.echoPs.toFixed(2)} ps after the main pulse. {Number.isFinite(numOrNaN(card.gateEnd)) ? '' : 'Set Gate end before it to avoid etalon oscillations in σ.'}
+                </p>
+              )}
+
+              {card.error ? (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-300 rounded px-3 py-2">{card.error}</p>
+              ) : (
+                <>
+                  {rangeFields(card.id, xEff, yEff, unitLabel)}
+                  <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
+                    <p className="text-xs text-slate-500">{card.sampleName} ÷ {card.refName} · {card.scale.title} ({unitLabel})</p>
+                    <div className="flex gap-1.5 flex-wrap">
+                      {viewButtons(card.id, mode)}
+                      <span className="w-px bg-slate-300 mx-0.5" />
+                      <button onClick={() => openExportDialog(getConvChartRef(card.id), safeName, legendItems, 'png')} className={btn}><Download size={12} /> PNG</button>
+                      <button onClick={() => openExportDialog(getConvChartRef(card.id), safeName, legendItems, 'svg')} className={btn}><Download size={12} /> SVG</button>
+                      <button onClick={() => exportCondCsv(card)} className={btn}><Download size={12} /> CSV</button>
+                    </div>
+                  </div>
+                  <div
+                    className="h-80 select-none" ref={getConvChartRef(card.id)} onMouseDown={(e) => e.preventDefault()}
+                    style={{ cursor: mode === 'pan' ? 'grab' : 'crosshair', userSelect: 'none', WebkitUserSelect: 'none', MozUserSelect: 'none' }}
+                  >
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart
+                        data={card.chartData}
+                        margin={{ top: 15, right: 15, bottom: 40, left: 20 }}
+                        onMouseDown={(e) => handleConvMouseDown(e, card.id, xEff, yEff)}
+                        onMouseMove={(e) => handleConvMouseMove(e, card.id)}
+                        onMouseUp={() => handleConvMouseUp(card.id)}
+                        onMouseLeave={() => handleConvMouseLeave(card.id)}
+                        onDoubleClick={() => resetConvView(card.id)}
+                      >
+                        <CartesianGrid stroke="#cbd5e1" strokeDasharray="3 3" />
+                        <XAxis dataKey="x" type="number" domain={xEff} allowDataOverflow ticks={niceTicks(xEff[0], xEff[1])} tickFormatter={(v) => v.toFixed(2)} stroke="#334155" tick={{ fontSize: 11 }}
+                          label={{ value: 'Frequency (THz)', position: 'insideBottom', offset: -5, fill: '#334155', fontSize: 11 }} />
+                        <YAxis domain={yEff} allowDataOverflow ticks={yTicks} tickFormatter={makeStepTickFormatter(yTicks)} stroke="#334155" tick={{ fontSize: 11 }} width={72}
+                          label={{ value: `${card.scale.title} (${unitLabel})`, angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
+                        <Tooltip cursor={false} contentStyle={{ background: 'rgba(255, 255, 255, 0.80)', border: '1px solid rgba(148, 163, 184, 0.85)', fontSize: 12, backdropFilter: 'blur(1.5px)' }} labelStyle={{ color: '#1e293b' }} formatter={(v) => `${formatSig6(v)} ${unitLabel}`} labelFormatter={(l) => fmtTipLabel(l, 'THz')} />
+                        <Customized component={ChartBorder} />
+                        {card.unreliableSpans.map((span, i) => (
+                          <ReferenceArea key={i} x1={span[0]} x2={span[1]} fill="#94a3b8" fillOpacity={0.18} stroke="none" ifOverflow="hidden" />
+                        ))}
+                        <ReferenceLine y={0} stroke="#94a3b8" strokeWidth={1} />
+                        {mode === 'zoom' && sel.x1 != null && sel.x2 != null && (
+                          <ReferenceArea x1={sel.x1} x2={sel.x2} y1={sel.y1} y2={sel.y2} strokeOpacity={0.4} stroke="#334155" fill="#334155" fillOpacity={0.15} />
+                        )}
+                        <Line dataKey="s1" name="σ₁" stroke={color} dot={false} isAnimationActive={false} strokeWidth={1.6} />
+                        <Line dataKey="s2" name="σ₂" stroke="#64748b" strokeDasharray="5 3" dot={false} isAnimationActive={false} strokeWidth={1.4} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  </div>
+                  <div className="flex flex-wrap gap-x-5 gap-y-1 justify-center pt-2 text-xs text-slate-800">
+                    <span className="inline-flex items-center gap-1.5"><span className="w-4 inline-block border-t-2" style={{ borderColor: color }} />σ₁ (real)</span>
+                    <span className="inline-flex items-center gap-1.5"><span className="w-4 inline-block border-t-2 border-dashed" style={{ borderColor: '#64748b' }} />σ₂ (imaginary)</span>
+                    <span className="inline-flex items-center gap-1.5"><span className="w-4 h-2.5 inline-block" style={{ background: 'rgba(148,163,184,0.35)' }} />reference too weak (unreliable)</span>
+                  </div>
+
+                  <label className="flex items-center gap-1.5 text-xs text-slate-900 mt-3">
+                    <input type="checkbox" checked={!!card.showTransmission} onChange={(e) => updateCondCard(card.id, { showTransmission: e.target.checked })} className="accent-slate-700" />
+                    Show transmission magnitude |T|
+                  </label>
+                  {card.showTransmission && (
+                    <div className="mt-2">
+                      {rangeFields(tId, txEff, tyEff, '|T|')}
+                      <div className="flex justify-end gap-1.5 mb-2 flex-wrap">
+                        {viewButtons(tId, tMode)}
+                        <span className="w-px bg-slate-300 mx-0.5" />
+                        <button onClick={() => openExportDialog(getConvChartRef(tId), `${safeName}_transmission`, [{ name: `${card.name} |T|`, color }], 'png')} className={btn}><Download size={12} /> PNG</button>
+                        <button onClick={() => openExportDialog(getConvChartRef(tId), `${safeName}_transmission`, [{ name: `${card.name} |T|`, color }], 'svg')} className={btn}><Download size={12} /> SVG</button>
+                      </div>
+                      <div
+                        className="h-56 select-none" ref={getConvChartRef(tId)} onMouseDown={(e) => e.preventDefault()}
+                        style={{ cursor: tMode === 'pan' ? 'grab' : 'crosshair', userSelect: 'none', WebkitUserSelect: 'none', MozUserSelect: 'none' }}
+                      >
+                        <ResponsiveContainer width="100%" height="100%">
+                          <LineChart
+                            margin={{ top: 15, right: 15, bottom: 40, left: 20 }}
+                            onMouseDown={(e) => handleConvMouseDown(e, tId, txEff, tyEff)}
+                            onMouseMove={(e) => handleConvMouseMove(e, tId)}
+                            onMouseUp={() => handleConvMouseUp(tId)}
+                            onMouseLeave={() => handleConvMouseLeave(tId)}
+                            onDoubleClick={() => resetConvView(tId)}
+                          >
+                            <CartesianGrid stroke="#cbd5e1" strokeDasharray="3 3" />
+                            <XAxis dataKey="x" type="number" domain={txEff} allowDataOverflow ticks={niceTicks(txEff[0], txEff[1])} tickFormatter={(v) => v.toFixed(2)} stroke="#334155" tick={{ fontSize: 11 }}
+                              label={{ value: 'Frequency (THz)', position: 'insideBottom', offset: -5, fill: '#334155', fontSize: 11 }} />
+                            <YAxis domain={tyEff} allowDataOverflow ticks={tyTicks} tickFormatter={makeStepTickFormatter(tyTicks)} stroke="#334155" tick={{ fontSize: 11 }} width={72}
+                              label={{ value: '|T|', angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
+                            <Tooltip cursor={false} contentStyle={{ background: 'rgba(255, 255, 255, 0.80)', border: '1px solid rgba(148, 163, 184, 0.85)', fontSize: 12, backdropFilter: 'blur(1.5px)' }} labelStyle={{ color: '#1e293b' }} formatter={(v) => formatSig6(v)} labelFormatter={(l) => fmtTipLabel(l, 'THz')} />
+                            <Customized component={ChartBorder} />
+                            {card.unreliableSpans.map((span, i) => (
+                              <ReferenceArea key={i} x1={span[0]} x2={span[1]} fill="#94a3b8" fillOpacity={0.18} stroke="none" ifOverflow="hidden" />
+                            ))}
+                            {tMode === 'zoom' && tSel.x1 != null && tSel.x2 != null && (
+                              <ReferenceArea x1={tSel.x1} x2={tSel.x2} y1={tSel.y1} y2={tSel.y2} strokeOpacity={0.4} stroke="#334155" fill="#334155" fillOpacity={0.15} />
+                            )}
+                            <Line data={card.tChartData} dataKey="y" name="|T|" stroke={color} dot={false} isAnimationActive={false} strokeWidth={1.4} />
+                          </LineChart>
+                        </ResponsiveContainer>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
+
+        <div className="rounded-lg border border-slate-400 bg-white p-4 shadow-sm">
+          <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
+            <p className="text-xs uppercase tracking-wide text-slate-600 font-mono">Compare results</p>
+            <label className="flex items-center gap-2 text-xs">
+              <span className="text-slate-900">Show as</span>
+              <select value={condCompareUnit} onChange={(e) => setCondCompareUnit(e.target.value)} className="bg-white border border-slate-400 rounded px-1.5 py-1 text-slate-800">
+                <option value="sheet">Sheet conductance (mS)</option>
+                <option value="bulk">Conductivity (S/cm)</option>
+              </select>
+            </label>
+          </div>
+          {condResults.filter((r) => !r.error).length === 0 ? (
+            <p className="text-xs text-slate-600">Add and configure at least one analysis above to compare results here.</p>
+          ) : (() => {
+            const shown = condCompareEntries.filter((e) => !e.skipped);
+            const skipped = condCompareEntries.filter((e) => e.skipped);
+            const unit = condCompareUnit === 'sheet' ? 'mS' : 'S/cm';
+            const title = condCompareUnit === 'sheet' ? 'Sheet conductance' : 'Conductivity';
+            const allVals = shown.flatMap((e) => e.cmpData.flatMap((pt) => [pt.s1, pt.s2]));
+            const cmpAutoX = shown.length ? [Math.min(...shown.map((e) => e.autoX[0])), Math.max(...shown.map((e) => e.autoX[1]))] : [0, 1];
+            const cmpX = validDomain(convXDomains[COND_COMPARE_ID]) || cmpAutoX;
+            const cmpY = validDomain(convYDomains[COND_COMPARE_ID]) || (allVals.length ? paddedRange([allVals]) : [0, 1]);
+            const cmpMode = getConvMode(COND_COMPARE_ID), cmpSel = getConvSel(COND_COMPARE_ID);
+            const cmpYTicks = niceTicks(cmpY[0], cmpY[1]);
+            const cmpLegend = shown.flatMap((e) => [{ name: `${e.name} σ₁`, color: condColorFor(e.id) }, { name: `${e.name} σ₂`, color: condColorFor(e.id) }]);
+            const btn = 'flex items-center gap-1 text-xs text-slate-800 hover:text-slate-900 border border-slate-400 rounded px-2 py-1 hover:border-slate-500 hover:bg-slate-100 transition';
+            const modeBtn = (active) => `flex items-center gap-1 text-xs border rounded px-2 py-1 transition ${active ? 'bg-slate-200 border-slate-600 text-slate-900' : 'text-slate-800 border-slate-400 hover:border-slate-500 hover:bg-slate-100'}`;
+            const field = 'w-full bg-white border border-slate-400 rounded px-1.5 py-1 text-slate-800';
+            return (
+              <>
+                <div className="flex flex-wrap gap-3 mb-3 text-xs">
+                  {condResults.filter((r) => !r.error).map((r) => (
+                    <label key={r.id} className="flex items-center gap-1.5">
+                      <input type="checkbox" checked={condCompareIds.includes(r.id)} onChange={() => toggleCondCompare(r.id)} className="accent-slate-700" />
+                      <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: condColorFor(r.id) }} />
+                      {r.name}
+                    </label>
+                  ))}
+                </div>
+                {skipped.length > 0 && (
+                  <p className="text-xs text-amber-800 mb-2">Not shown (no film thickness entered): {skipped.map((e) => e.name).join(', ')}.</p>
+                )}
+                {shown.length === 0 ? (
+                  <p className="text-xs text-slate-600">Select one or more results above to overlay them here. Solid = σ₁, dashed = σ₂; unreliable frequencies are omitted.</p>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2 text-xs">
+                      {[['X min (THz)', 'x', 0], ['X max (THz)', 'x', 1], [`Y min (${unit})`, 'y', 0], [`Y max (${unit})`, 'y', 1]].map(([label, axis, i]) => {
+                        const dom = axis === 'x' ? cmpX : cmpY;
+                        const setter = axis === 'x' ? setConvXDomains : setConvYDomains;
+                        return (
+                          <label key={label} className="space-y-1">
+                            <span className="text-slate-900 block">{label}</span>
+                            <NumberRangeField value={roundDisp(dom[i])} onCommit={(v) => setter((prev) => ({ ...prev, [COND_COMPARE_ID]: i === 0 ? [v, dom[1]] : [dom[0], v] }))} className={field} />
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <div className="flex justify-end gap-1.5 mb-2 flex-wrap">
+                      <button onClick={() => setConvModes((prev) => ({ ...prev, [COND_COMPARE_ID]: 'zoom' }))} className={modeBtn(cmpMode === 'zoom')}><ZoomIn size={12} /> Zoom</button>
+                      <button onClick={() => setConvModes((prev) => ({ ...prev, [COND_COMPARE_ID]: 'pan' }))} className={modeBtn(cmpMode === 'pan')}><Move size={12} /> Pan</button>
+                      <button onClick={() => resetConvView(COND_COMPARE_ID)} className={btn}><RotateCcw size={12} /> Reset</button>
+                      <span className="w-px bg-slate-300 mx-0.5" />
+                      <button onClick={() => openExportDialog(getConvChartRef(COND_COMPARE_ID), 'thz_conductivity_compare', cmpLegend, 'png')} className={btn}><Download size={12} /> PNG</button>
+                      <button onClick={() => openExportDialog(getConvChartRef(COND_COMPARE_ID), 'thz_conductivity_compare', cmpLegend, 'svg')} className={btn}><Download size={12} /> SVG</button>
+                      <button onClick={exportCondCompareCsv} className={btn}><Download size={12} /> CSV</button>
+                    </div>
+                    <div
+                      className="h-96 select-none" ref={getConvChartRef(COND_COMPARE_ID)} onMouseDown={(e) => e.preventDefault()}
+                      style={{ cursor: cmpMode === 'pan' ? 'grab' : 'crosshair', userSelect: 'none', WebkitUserSelect: 'none', MozUserSelect: 'none' }}
+                    >
+                      <ResponsiveContainer width="100%" height="100%">
+                        <LineChart
+                          margin={{ top: 15, right: 15, bottom: 40, left: 20 }}
+                          onMouseDown={(e) => handleConvMouseDown(e, COND_COMPARE_ID, cmpX, cmpY)}
+                          onMouseMove={(e) => handleConvMouseMove(e, COND_COMPARE_ID)}
+                          onMouseUp={() => handleConvMouseUp(COND_COMPARE_ID)}
+                          onMouseLeave={() => handleConvMouseLeave(COND_COMPARE_ID)}
+                          onDoubleClick={() => resetConvView(COND_COMPARE_ID)}
+                        >
+                          <CartesianGrid stroke="#cbd5e1" strokeDasharray="3 3" />
+                          <XAxis dataKey="x" type="number" domain={cmpX} allowDataOverflow ticks={niceTicks(cmpX[0], cmpX[1])} tickFormatter={(v) => v.toFixed(2)} stroke="#334155" tick={{ fontSize: 11 }}
+                            label={{ value: 'Frequency (THz)', position: 'insideBottom', offset: -5, fill: '#334155', fontSize: 11 }} />
+                          <YAxis domain={cmpY} allowDataOverflow ticks={cmpYTicks} tickFormatter={makeStepTickFormatter(cmpYTicks)} stroke="#334155" tick={{ fontSize: 11 }} width={72}
+                            label={{ value: `${title} (${unit})`, angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
+                          <Tooltip cursor={false} contentStyle={{ background: 'rgba(255, 255, 255, 0.80)', border: '1px solid rgba(148, 163, 184, 0.85)', fontSize: 12, backdropFilter: 'blur(1.5px)' }} labelStyle={{ color: '#1e293b' }} formatter={(v) => `${formatSig6(v)} ${unit}`} labelFormatter={(l) => fmtTipLabel(l, 'THz')} />
+                          <Legend verticalAlign="bottom" align="center" wrapperStyle={{ fontSize: 11, paddingTop: 20 }} />
+                          <Customized component={ChartBorder} />
+                          <ReferenceLine y={0} stroke="#94a3b8" strokeWidth={1} />
+                          {cmpMode === 'zoom' && cmpSel.x1 != null && cmpSel.x2 != null && (
+                            <ReferenceArea x1={cmpSel.x1} x2={cmpSel.x2} y1={cmpSel.y1} y2={cmpSel.y2} strokeOpacity={0.4} stroke="#334155" fill="#334155" fillOpacity={0.15} />
+                          )}
+                          {shown.flatMap((e) => [
+                            <Line key={`${e.id}_1`} data={e.cmpData} dataKey="s1" name={`${e.name} σ₁`} stroke={condColorFor(e.id)} dot={false} isAnimationActive={false} strokeWidth={1.5} />,
+                            <Line key={`${e.id}_2`} data={e.cmpData} dataKey="s2" name={`${e.name} σ₂`} stroke={condColorFor(e.id)} strokeDasharray="5 3" dot={false} isAnimationActive={false} strokeWidth={1.3} />,
+                          ])}
+                        </LineChart>
+                      </ResponsiveContainer>
+                    </div>
                   </>
                 )}
               </>
