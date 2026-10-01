@@ -845,61 +845,201 @@ function resampleOnCommonGrid(a, b, gateStart, gateEnd) {
   return { grid, ya, yb, lo, hi };
 }
 
-// Returns sheet conductance σ_s = σ1 + iσ2 (in S) per frequency, plus the complex transmission.
-// refType 'substrate': reference is the bare substrate; deltaLUm = sample substrate − reference substrate.
-// refType 'air':       reference is an empty beam path; subThicknessUm and nSub remove the substrate.
+// Tukey (tapered cosine) window, same definition as scipy.signal.windows.tukey(M, alpha).
+function tukeyWindow(M, alpha) {
+  const w = new Array(M).fill(1);
+  if (M < 2 || !(alpha > 0)) return w;
+  const edge = (alpha * (M - 1)) / 2;
+  for (let i = 0; i < M; i++) {
+    if (i < edge) w[i] = 0.5 * (1 + Math.cos(Math.PI * (i / edge - 1)));
+    else if (i > M - 1 - edge) w[i] = 0.5 * (1 + Math.cos(Math.PI * ((M - 1 - i) / edge - 1)));
+  }
+  return w;
+}
+
+// Best lag (in samples, sub-sample via parabolic refinement) maximizing the normalized
+// correlation between a[segStart..segEnd) and b shifted by that lag (b later = positive lag).
+// sign = -1 looks for an inverted copy (e.g. the substrate echo behind a metal film).
+function bestLag(a, b, segStart, segEnd, lagMin, lagMax, sign = 1) {
+  let aa = 0;
+  for (let i = segStart; i < segEnd; i++) aa += a[i] * a[i];
+  const corrAt = (lag) => {
+    let ab = 0, bb = 0;
+    for (let i = segStart; i < segEnd; i++) {
+      const j = i + lag;
+      if (j < 0 || j >= b.length) return -Infinity;
+      ab += a[i] * b[j]; bb += b[j] * b[j];
+    }
+    return bb > 0 && aa > 0 ? (sign * ab) / Math.sqrt(aa * bb) : -Infinity;
+  };
+  let best = -Infinity, bestL = null;
+  for (let lag = lagMin; lag <= lagMax; lag++) {
+    const c = corrAt(lag);
+    if (c > best) { best = c; bestL = lag; }
+  }
+  if (bestL == null) return null;
+  const yl = corrAt(bestL - 1), yr = corrAt(bestL + 1);
+  let frac = 0;
+  if (Number.isFinite(yl) && Number.isFinite(yr)) {
+    const d = yl - 2 * best + yr;
+    if (d < 0) frac = Math.max(-1, Math.min(1, (0.5 * (yl - yr)) / d));
+  }
+  return { lag: bestL + frac, corr: best };
+}
+
+// Returns sheet conductance G = σ1 + iσ2 (in S) per frequency, plus transmission and diagnostics.
+// Method (matches the reference analysis notebook):
+//   1. Both traces on one uniform time grid (shared time origin, so phase = relative delay).
+//   2. Pre-pulse baseline removed from each trace.
+//   3. Main-pulse delay Δt of sample vs reference measured by cross-correlation.
+//   4. Each trace windowed around its OWN pulse with a Tukey window of the same length
+//      (the sample window is shifted by Δt), excluding the substrate echo.
+//   5. T = S/R; the substrate delay is removed with e^{iωΔt}, using the measured Δt
+//      (delayMode 'measured', default) or (n−1)L/c from nominal values ('nominal').
+//      Measured is robust to errors in n and L, which otherwise create a spurious Im G that
+//      grows linearly with frequency. It assumes the film adds no delay of its own (true for
+//      metallic films with nearly real G); for films with large σ2 use 'nominal' with accurate n, L.
+//   6. Magnitude-only G (ignores phase) as a cross-check, and water-masked band averages.
+// refType 'substrate': reference is the bare substrate (Δt ≈ (n−1)ΔL/c for a thickness mismatch).
+// refType 'air':       reference is an empty beam path (Δt ≈ (n−1)L/c).
 function extractConductivity(p) {
-  const { sample, reference, refType, nSub, subThicknessUm, deltaLUm, gateStart, gateEnd, zeroPadFactor, timeUnit, shadeThresholdDB } = p;
+  const { sample, reference, refType, nSub, subThicknessUm, deltaLUm, zeroPadFactor, timeUnit, shadeThresholdDB } = p;
+  const delayMode = p.delayMode === 'nominal' ? 'nominal' : 'measured';
+  const winBefore = Number.isFinite(p.winBeforePs) && p.winBeforePs > 0 ? p.winBeforePs : 3.5;
+  const winAfter = Number.isFinite(p.winAfterPs) && p.winAfterPs > 0 ? p.winAfterPs : 8;
+  const alpha = Number.isFinite(p.tukeyAlpha) ? p.tukeyAlpha : 0.3;
+  const band = [Number.isFinite(p.bandLo) ? p.bandLo : 0.3, Number.isFinite(p.bandHi) ? p.bandHi : 1.0];
   if (!(nSub >= 1)) return { error: 'Enter a substrate refractive index ≥ 1.' };
-  if (refType === 'air' && !(subThicknessUm > 0)) return { error: 'Air reference needs the substrate thickness.' };
-  const rs = resampleOnCommonGrid(sample, reference, gateStart, gateEnd);
-  if (!rs) return { error: 'Sample and reference do not overlap enough in time (check the time gate).' };
+  if (refType === 'air' && delayMode === 'nominal' && !(subThicknessUm > 0)) return { error: 'Nominal delay correction with an air reference needs the substrate thickness.' };
 
-  const opts = { windowType: 'none', zeroPadFactor: Math.max(1, zeroPadFactor || 1), timeUnit };
-  const S = computeFFT(rs.grid, rs.ya, opts);
-  const R = computeFFT(rs.grid, rs.yb, opts);
-  const n = nSub;
-  const L = refType === 'air' ? subThicknessUm : (Number.isFinite(deltaLUm) ? deltaLUm : 0);
+  const rs = resampleOnCommonGrid(sample, reference);
+  if (!rs) return { error: 'Sample and reference do not overlap enough in time.' };
+  const { grid } = rs;
+  const N = grid.length;
+  const toPs = UNIT_TO_PS[timeUnit] ?? 1;
+  const dtPs = (grid[1] - grid[0]) * toPs;
+  const nb = Math.round(winBefore / dtPs), na = Math.round(winAfter / dtPs);
+  const M = nb + na;
 
-  const refDB = toDB(R.mags);
+  // Reference pulse position, then baseline from before the reference window.
+  let refPk = 0;
+  for (let i = 1; i < N; i++) if (Math.abs(rs.yb[i]) > Math.abs(rs.yb[refPk])) refPk = i;
+  const refStart = refPk - nb;
+  if (refStart < 0 || refPk + na > N) return { error: 'The window extends beyond the reference data — reduce "window before/after".' };
+  const baseline = (y, upTo) => {
+    const k = Math.max(0, Math.min(upTo, N));
+    if (k < 5) return 0;
+    let acc = 0;
+    for (let i = 0; i < k; i++) acc += y[i];
+    return acc / k;
+  };
+  const ref = rs.yb.map((v) => v - baseline(rs.yb, refStart));
+  const samRaw = rs.ya.map((v) => v - baseline(rs.ya, refStart));
+
+  // Measured main-pulse delay (sample later = positive), correlating within the reference window.
+  const seg0 = Math.max(0, refPk - Math.round(3 / dtPs)), seg1 = Math.min(N, refPk + Math.round(3 / dtPs));
+  const lagMax = Math.max(1, Math.min(N - seg1, Math.round(30 / dtPs)));
+  const lagMin = -Math.min(seg0, Math.round(5 / dtPs));
+  const d = bestLag(ref, samRaw, seg0, seg1, lagMin, lagMax);
+  if (!d) return { error: 'Could not measure the sample delay.' };
+  const delayPs = d.lag * dtPs;
+
+  // Same-length Tukey windows, each centered on its own pulse.
+  const samStart = Math.round(refPk + d.lag) - nb;
+  if (samStart < 0 || samStart + M > N) return { error: 'The window extends beyond the sample data — reduce "window before/after".' };
+  const sam = samRaw; // baseline already removed
+  const tw = tukeyWindow(M, alpha);
+  const P = nextPow2(N * Math.max(1, zeroPadFactor || 1));
+  const bufR = new Array(P).fill(0), bufS = new Array(P).fill(0);
+  for (let i = 0; i < M; i++) {
+    bufR[refStart + i] = ref[refStart + i] * tw[i];
+    bufS[samStart + i] = sam[samStart + i] * tw[i];
+  }
+  const R = math.fft(bufR), S = math.fft(bufS);
+  const half = Math.floor(P / 2);
+  const rMag = new Array(half);
+  for (let k = 0; k < half; k++) rMag[k] = Math.hypot(R[k].re, R[k].im);
+  const refDB = toDB(rMag);
   const refPeakDB = Math.max(...refDB.slice(1));
   const thr = Number.isFinite(shadeThresholdDB) ? shadeThresholdDB : 20;
 
-  const out = { freqs: [], Tre: [], Tim: [], Tmag: [], Tphase: [], sig1: [], sig2: [], unreliable: [] };
-  for (let k = 1; k < S.freqs.length; k++) {
-    const f = S.freqs[k];
-    const den = R.re[k] * R.re[k] + R.im[k] * R.im[k];
+  const n = nSub;
+  const nominalTau = ((n - 1) * (refType === 'air' ? subThicknessUm : (Number.isFinite(deltaLUm) ? deltaLUm : 0))) / C_UM_PER_PS;
+  const tau = delayMode === 'measured' ? delayPs : nominalTau;
+
+  const out = { freqs: [], Tre: [], Tim: [], Tmag: [], Tphase: [], sig1: [], sig2: [], sigMag: [], unreliable: [] };
+  for (let k = 1; k < half; k++) {
+    const f = k / (P * dtPs);
+    const rr = R[k].re, ri = R[k].im, sr = S[k].re, si = S[k].im;
+    const den = rr * rr + ri * ri;
     if (!(den > 0)) continue;
-    // FFT ratio, then conjugate into the e^{-iωt} physics convention.
-    const tRe = (S.re[k] * R.re[k] + S.im[k] * R.im[k]) / den;
-    const tIm = -((S.im[k] * R.re[k] - S.re[k] * R.im[k]) / den);
+    // FFT ratio, conjugated into the e^{-iωt} physics convention.
+    const tRe = (sr * rr + si * ri) / den;
+    const tIm = -((si * rr - sr * ri) / den);
     const tMag2 = tRe * tRe + tIm * tIm;
     if (!(tMag2 > 0)) continue;
-    // 1/T
-    const invRe = tRe / tMag2, invIm = -tIm / tMag2;
-    // Propagation phase through the extra (or whole) substrate: φ = (n−1)·ω·L/c, ω = 2πf.
-    const phi = (n - 1) * 2 * Math.PI * f * L / C_UM_PER_PS;
+    const invRe = tRe / tMag2, invIm = -tIm / tMag2; // 1/T
+    const phi = 2 * Math.PI * f * tau;
     const eRe = Math.cos(phi), eIm = Math.sin(phi);
-    const qRe = eRe * invRe - eIm * invIm; // e^{iφ}/T
+    const qRe = eRe * invRe - eIm * invIm; // e^{iωΔt}/T
     const qIm = eRe * invIm + eIm * invRe;
-    let s1, s2;
+    const tAbs = Math.sqrt(tMag2);
+    let s1, s2, sm;
     if (refType === 'air') {
       const a = (4 * n) / (n + 1);
       s1 = (a * qRe - (1 + n)) / Z0_OHM;
       s2 = (a * qIm) / Z0_OHM;
+      sm = (a / tAbs - (1 + n)) / Z0_OHM;
     } else {
       s1 = ((1 + n) * (qRe - 1)) / Z0_OHM;
       s2 = ((1 + n) * qIm) / Z0_OHM;
+      sm = ((1 + n) * (1 / tAbs - 1)) / Z0_OHM;
     }
     out.freqs.push(f);
-    out.Tre.push(tRe); out.Tim.push(tIm); out.Tmag.push(Math.sqrt(tMag2));
+    out.Tre.push(tRe); out.Tim.push(tIm); out.Tmag.push(tAbs);
     out.Tphase.push(Math.atan2(tIm, tRe));
-    out.sig1.push(s1); out.sig2.push(s2);
+    out.sig1.push(s1); out.sig2.push(s2); out.sigMag.push(sm);
     out.unreliable.push(refDB[k] < refPeakDB - thr);
   }
-  if (out.freqs.length < 4) return { error: 'Not enough frequency points — widen the time gate.' };
+  if (out.freqs.length < 4) return { error: 'Not enough frequency points — widen the window.' };
   out.Tphase = unwrapPhase(out.Tphase);
-  out.gate = [rs.lo, rs.hi];
+
+  // Band averages (mean ± sd), water-vapor lines masked (±0.02 THz), unreliable bins excluded.
+  const inBand = out.freqs.map((f, i) => f >= band[0] && f <= band[1] && !out.unreliable[i]
+    && WATER_VAPOR_LINES.every((w) => Math.abs(f - w) > 0.02));
+  const stats = (arr) => {
+    const v = arr.filter((_, i) => inBand[i]);
+    if (!v.length) return null;
+    const mean = v.reduce((a, b) => a + b, 0) / v.length;
+    const sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / v.length);
+    return { mean, sd, count: v.length };
+  };
+  out.bandStats = { band, sig1: stats(out.sig1), sig2: stats(out.sig2), sigMag: stats(out.sigMag) };
+
+  out.delayPs = delayPs;
+  out.delayCorr = d.corr;
+  out.tauUsedPs = tau;
+  out.delayMode = delayMode;
+  out.window = { before: nb * dtPs, after: na * dtPs };
+  if (refType === 'air' && subThicknessUm > 0) out.impliedN = 1 + (C_UM_PER_PS * delayPs) / subThicknessUm;
+  if (refType === 'substrate' && n > 1) out.impliedDeltaLUm = (C_UM_PER_PS * delayPs) / (n - 1);
+
+  // Air reference: substrate echo in the sample gives n and d independently of the nominal values:
+  // Δt = (n−1)d/c and τ_echo = 2nd/c (the echo is often inverted behind a metal film).
+  if (refType === 'air' && delayPs > 0) {
+    const sPk = Math.round(refPk + d.lag);
+    const e0 = Math.max(0, sPk - Math.round(2 / dtPs)), e1 = Math.min(N, sPk + Math.round(3 / dtPs));
+    const eMin = Math.round(Math.max(winAfter * 0.5, 3) / dtPs), eMax = Math.min(N - e1, Math.round(40 / dtPs));
+    if (eMax > eMin) {
+      const cands = [1, -1].map((sg) => ({ sg, r: bestLag(samRaw, samRaw, e0, e1, eMin, eMax, sg) })).filter((c) => c.r);
+      if (cands.length) {
+        const bestE = cands.reduce((a, b) => (b.r.corr > a.r.corr ? b : a));
+        const echoPs = bestE.r.lag * dtPs;
+        const A = (C_UM_PER_PS * echoPs) / 2, B = C_UM_PER_PS * delayPs; // n·d and (n−1)·d in µm
+        if (A > B && B > 0) out.echo = { spacingPs: echoPs, corr: bestE.r.corr, sign: bestE.sg, n: A / (A - B), dUm: A - B };
+      }
+    }
+  }
   return out;
 }
 
@@ -1767,6 +1907,9 @@ export default function THzAnalyzer() {
   const [condCompareIds, setCondCompareIds] = useState([]);
   const [condCompareUnit, setCondCompareUnit] = useState('sheet'); // 'sheet' | 'bulk'
   const [condIndexStatus, setCondIndexStatus] = useState({}); // { [cardId]: message }
+  // 'physics' = e^{-iωt} (Drude σ2 > 0, standard in THz literature);
+  // 'numpy'   = e^{+iωt}, as numpy's FFT gives directly (Im G has the opposite sign).
+  const [condSignConv, setCondSignConv] = useState('physics');
   const COND_COMPARE_ID = 'cond__compare';
 
   const newCondCard = (prevLen, overrides = {}) => ({
@@ -1774,8 +1917,8 @@ export default function THzAnalyzer() {
     name: `Film ${prevLen + 1}`,
     sampleId: '', refId: '', refType: 'substrate',
     nSub: '3.418', subThicknessUm: '500', deltaLUm: '0', filmThicknessNm: '',
-    gateStart: '', gateEnd: '', shadeThresholdDB: '20',
-    outUnit: 'sheet', showTransmission: false,
+    delayMode: 'measured', winBeforePs: '3.5', winAfterPs: '8', bandLo: '0.3', bandHi: '1.0', shadeThresholdDB: '20',
+    outUnit: 'sheet', showTransmission: false, showMagCheck: true,
     idxSubId: '', idxAirId: '',
     color: COLORS[prevLen % COLORS.length],
     ...overrides,
@@ -1820,20 +1963,29 @@ export default function THzAnalyzer() {
       nSub: numOrNaN(card.nSub),
       subThicknessUm: numOrNaN(card.subThicknessUm),
       deltaLUm: numOrNaN(card.deltaLUm) || 0,
-      gateStart: numOrNaN(card.gateStart), gateEnd: numOrNaN(card.gateEnd),
+      delayMode: card.delayMode,
+      winBeforePs: numOrNaN(card.winBeforePs), winAfterPs: numOrNaN(card.winAfterPs),
+      bandLo: numOrNaN(card.bandLo), bandHi: numOrNaN(card.bandHi),
       zeroPadFactor: Number(zeroPadFactor) || 1, timeUnit,
       shadeThresholdDB: numOrNaN(card.shadeThresholdDB),
     });
     if (res.error) return { ...card, error: res.error };
+    if (condSignConv === 'numpy') {
+      res.sig2 = res.sig2.map((v) => -v);
+      res.Tim = res.Tim.map((v) => -v);
+      res.Tphase = res.Tphase.map((v) => -v);
+      if (res.bandStats.sig2) res.bandStats.sig2 = { ...res.bandStats.sig2, mean: -res.bandStats.sig2.mean };
+    }
     const scale = condScale(card.outUnit, card.filmThicknessNm);
     if (!scale) return { ...card, error: 'Enter the film thickness to show bulk conductivity (S/cm), or switch to sheet conductance.' };
     const s1 = res.sig1.map((v) => v * scale.factor);
     const s2 = res.sig2.map((v) => v * scale.factor);
+    const sm = res.sigMag.map((v) => v * scale.factor);
     const stride = Math.max(1, Math.floor(res.freqs.length / 1500));
     const chartData = [];
     const tChartData = [];
     for (let i = 0; i < res.freqs.length; i += stride) {
-      chartData.push({ x: res.freqs[i], s1: s1[i], s2: s2[i] });
+      chartData.push({ x: res.freqs[i], s1: s1[i], s2: s2[i], sm: sm[i] });
       tChartData.push({ x: res.freqs[i], y: res.Tmag[i] });
     }
     // Default view: the band where the reference is strong enough (≥ shade threshold).
@@ -1845,13 +1997,13 @@ export default function THzAnalyzer() {
     const autoY = paddedRange([s1.filter((_, i) => inX(i)), s2.filter((_, i) => inX(i))]);
     const autoTY = paddedRange([res.Tmag.filter((_, i) => inX(i))]);
     const nS = numOrNaN(card.nSub), Ls = numOrNaN(card.subThicknessUm);
-    const echoPs = nS >= 1 && Ls > 0 ? (2 * nS * Ls) / C_UM_PER_PS : null;
+    const echoPs = res.echo ? res.echo.spacingPs : (nS >= 1 && Ls > 0 ? (2 * nS * Ls) / C_UM_PER_PS : null);
     return {
       ...card, ...res, s1, s2, scale, chartData, tChartData, autoX, autoY, autoTY, echoPs,
       unreliableSpans: findTrueSpans(res.freqs, res.unreliable),
       sampleName: sample.name, refName: reference.name, error: null,
     };
-  }), [condCards, datasets, zeroPadFactor, timeUnit]);
+  }), [condCards, datasets, zeroPadFactor, timeUnit, condSignConv]);
 
   const condColorFor = (id) => {
     const idx = condResults.findIndex((r) => r.id === id);
@@ -1874,12 +2026,16 @@ export default function THzAnalyzer() {
     if (!r || r.error) { addError('Nothing to export for this card yet.'); return; }
     const d = numOrNaN(r.filmThicknessNm);
     const bulk = d > 0 ? 1 / (d * 1e-7) : null;
-    const header = ['Frequency (THz)', 'Re T', 'Im T', '|T|', 'Phase T (rad)', 'sigma1 sheet (S)', 'sigma2 sheet (S)'];
+    const conv = condSignConv === 'numpy' ? 'numpy e^{+iwt}' : 'physics e^{-iwt}';
+    const header = ['Frequency (THz)', 'Re T', 'Im T', '|T|', 'Phase T (rad)', 'sigma1 sheet (S)', `sigma2 sheet (S) [${conv}]`, 'G magnitude-only (S)'];
     if (bulk) header.push('sigma1 (S/cm)', 'sigma2 (S/cm)');
     header.push('Reliable (1=yes)');
-    const rows = [header];
+    const rows = [
+      [`# delay correction: ${r.delayMode}; measured delay ${roundSig(r.delayPs)} ps; delay used ${roundSig(r.tauUsedPs)} ps; window -${roundSig(r.window.before)}/+${roundSig(r.window.after)} ps (Tukey 0.3); n = ${r.nSub}`],
+      header,
+    ];
     for (let i = 0; i < r.freqs.length; i++) {
-      const row = [r.freqs[i], r.Tre[i], r.Tim[i], r.Tmag[i], r.Tphase[i], r.sig1[i], r.sig2[i]].map((v) => roundSig(v));
+      const row = [r.freqs[i], r.Tre[i], r.Tim[i], r.Tmag[i], r.Tphase[i], r.sig1[i], r.sig2[i], r.sigMag[i]].map((v) => roundSig(v));
       if (bulk) row.push(roundSig(r.sig1[i] * bulk), roundSig(r.sig2[i] * bulk));
       row.push(r.unreliable[i] ? 0 : 1);
       rows.push(row);
@@ -2071,14 +2227,16 @@ export default function THzAnalyzer() {
           sourceA: resolveRef(c.sourceAId), sourceB: resolveRef(c.sourceBId),
         };
       }),
+      conductivitySignConvention: condSignConv,
       // Tab 5: dataset references stored as indices (ids are regenerated on load).
       conductivity: condCards.map((c) => {
         const idx = (id) => { const i = datasets.findIndex((d) => d.id === id); return i === -1 ? null : i; };
         return {
           name: c.name, color: c.color, refType: c.refType,
           nSub: c.nSub, subThicknessUm: c.subThicknessUm, deltaLUm: c.deltaLUm, filmThicknessNm: c.filmThicknessNm,
-          gateStart: c.gateStart, gateEnd: c.gateEnd, shadeThresholdDB: c.shadeThresholdDB,
-          outUnit: c.outUnit, showTransmission: !!c.showTransmission,
+          delayMode: c.delayMode, winBeforePs: c.winBeforePs, winAfterPs: c.winAfterPs,
+          bandLo: c.bandLo, bandHi: c.bandHi, shadeThresholdDB: c.shadeThresholdDB,
+          outUnit: c.outUnit, showTransmission: !!c.showTransmission, showMagCheck: c.showMagCheck !== false,
           sample: idx(c.sampleId), reference: idx(c.refId), idxSub: idx(c.idxSubId), idxAir: idx(c.idxAirId),
         };
       }),
@@ -2192,15 +2350,19 @@ export default function THzAnalyzer() {
         const str = (v, dflt) => (typeof v === 'string' ? v : (Number.isFinite(v) ? String(v) : dflt));
         setCondCompareIds([]);
         setCondIndexStatus({});
+        setCondSignConv(session.conductivitySignConvention === 'numpy' ? 'numpy' : 'physics');
         setCondCards(condSaved.map((c, i) => ({
           id: `cond_${Date.now()}_${i}_${Math.random().toString(36).slice(2)}`,
           name: c.name || `Film ${i + 1}`,
           color: /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : COLORS[i % COLORS.length],
           refType: c.refType === 'air' ? 'air' : 'substrate',
           nSub: str(c.nSub, '3.418'), subThicknessUm: str(c.subThicknessUm, '500'), deltaLUm: str(c.deltaLUm, '0'),
-          filmThicknessNm: str(c.filmThicknessNm, ''), gateStart: str(c.gateStart, ''), gateEnd: str(c.gateEnd, ''),
+          filmThicknessNm: str(c.filmThicknessNm, ''),
+          delayMode: c.delayMode === 'nominal' ? 'nominal' : 'measured',
+          winBeforePs: str(c.winBeforePs, '3.5'), winAfterPs: str(c.winAfterPs, '8'),
+          bandLo: str(c.bandLo, '0.3'), bandHi: str(c.bandHi, '1.0'),
           shadeThresholdDB: str(c.shadeThresholdDB, '20'),
-          outUnit: c.outUnit === 'bulk' ? 'bulk' : 'sheet', showTransmission: !!c.showTransmission,
+          outUnit: c.outUnit === 'bulk' ? 'bulk' : 'sheet', showTransmission: !!c.showTransmission, showMagCheck: c.showMagCheck !== false,
           sampleId: dsId(c.sample), refId: dsId(c.reference), idxSubId: dsId(c.idxSub), idxAirId: dsId(c.idxAir),
         })));
 
@@ -4054,12 +4216,21 @@ export default function THzAnalyzer() {
       <div className="p-6 space-y-4">
         <div className="flex items-center justify-between">
           <p className="text-xs uppercase tracking-wide text-slate-600 font-mono">Thin-film conductivity from THz transmission</p>
+          <div className="flex items-center gap-3 flex-wrap">
+          <label className="flex items-center gap-2 text-xs" title="Only the sign of σ₂ (and of the transmission phase) differs between conventions">
+            <span className="text-slate-900">Sign convention</span>
+            <select value={condSignConv} onChange={(e) => setCondSignConv(e.target.value)} className="bg-white border border-slate-400 rounded px-1.5 py-1 text-slate-800">
+              <option value="physics">Physics, e^(−iωt) (Drude σ₂ &gt; 0)</option>
+              <option value="numpy">numpy FFT, e^(+iωt)</option>
+            </select>
+          </label>
           <button
             onClick={addCondCard}
             className="flex items-center gap-1.5 text-xs bg-slate-200 border border-slate-600 text-slate-900 rounded px-3 py-1.5 hover:bg-slate-300 transition"
           >
             <Sparkles size={12} /> Add new analysis
           </button>
+          </div>
         </div>
 
         {condResults.length === 0 && (
@@ -4164,8 +4335,8 @@ export default function THzAnalyzer() {
 
               <p className="text-xs text-slate-500 mb-3 font-mono">
                 {isAir
-                  ? 'σ_s = [4n·e^{i(n−1)ωL/c} / ((n+1)·T) − (1+n)] / Z₀   (removes the substrate’s interfaces and delay)'
-                  : 'σ_s = (1+n)/Z₀ · [e^{i(n−1)ωΔL/c} / T − 1]   (ΔL = sample substrate − reference substrate)'}
+                  ? 'G = [4n·e^{iωΔt} / ((n+1)·T) − (1+n)] / Z₀   (Δt = substrate delay; removes the substrate’s interfaces and delay)'
+                  : 'G = (1+n)/Z₀ · [e^{iωΔt} / T − 1]   (Δt = residual delay from any substrate thickness mismatch)'}
               </p>
 
               <div className="rounded border border-slate-300 bg-slate-50 p-3 mb-3 text-xs space-y-2">
@@ -4179,8 +4350,8 @@ export default function THzAnalyzer() {
                     </select>
                   </label>
                   {numField('Refractive index n', 'nSub', 'e.g. 3.418', 'THz refractive index of the substrate (real; absorption neglected)')}
-                  {numField(`Thickness L (µm)${isAir ? '' : ', optional'}`, 'subThicknessUm', 'e.g. 500', isAir ? 'Required: the whole substrate is removed from an air reference' : 'Used only to predict the first substrate echo')}
-                  {!isAir && numField('ΔL, sample − ref (µm)', 'deltaLUm', '0', 'Substrate thickness difference between the sample and reference pieces. A few µm matters at THz frequencies.')}
+                  {numField('Nominal thickness L (µm)', 'subThicknessUm', 'e.g. 500', isAir && card.delayMode === 'nominal' ? 'Required for the nominal delay correction' : 'Used for the delay cross-check and the n estimate; not needed for the measured delay correction')}
+                  {!isAir && card.delayMode === 'nominal' && numField('ΔL, sample − ref (µm)', 'deltaLUm', '0', 'Substrate thickness difference between the sample and reference pieces. A few µm matters at THz frequencies.')}
                 </div>
                 <details className="text-slate-700">
                   <summary className="cursor-pointer select-none">Estimate n from a bare-substrate and an air trace</summary>
@@ -4193,7 +4364,17 @@ export default function THzAnalyzer() {
                 </details>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 mb-2 text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-2 text-xs">
+                <label className="space-y-1" title="How the substrate delay Δt in e^{iωΔt} is obtained">
+                  <span className="text-slate-900 block">Delay correction</span>
+                  <select value={card.delayMode} onChange={(e) => updateCondCard(card.id, { delayMode: e.target.value })} className={field}>
+                    <option value="measured">Measured (cross-correlation)</option>
+                    <option value="nominal">{isAir ? 'Nominal: (n−1)L/c' : 'Nominal: (n−1)ΔL/c'}</option>
+                  </select>
+                </label>
+                {numField('Window before peak (ps)', 'winBeforePs', '3.5', 'Tukey window (α = 0.3) around each pulse; same length for sample and reference')}
+                {numField('Window after peak (ps)', 'winAfterPs', '8', 'Must end before the substrate echo')}
+                {numField('Shade below (dB)', 'shadeThresholdDB', '20', 'Frequencies where the reference is this far below its peak are shaded and excluded from auto-range and averages')}
                 {numField('Film thickness d (nm)', 'filmThicknessNm', 'optional', 'Needed only for bulk conductivity (S/cm)')}
                 <label className="space-y-1">
                   <span className="text-slate-900 block">Show as</span>
@@ -4202,14 +4383,36 @@ export default function THzAnalyzer() {
                     <option value="bulk">Conductivity (S/cm)</option>
                   </select>
                 </label>
-                {numField(`Gate start (${timeUnit})`, 'gateStart', 'auto', 'Only this time range of both traces is used')}
-                {numField(`Gate end (${timeUnit})`, 'gateEnd', 'auto', 'Set before the first substrate echo to remove etalon oscillations')}
-                {numField('Shade below (dB)', 'shadeThresholdDB', '20', 'Frequencies where the reference is this far below its peak are shaded and excluded from auto-range')}
+                {numField('Band from (THz)', 'bandLo', '0.3', 'Band for the averages below (water-vapor lines masked)')}
+                {numField('Band to (THz)', 'bandHi', '1.0', 'Band for the averages below (water-vapor lines masked)')}
               </div>
-              {ok && card.echoPs != null && (
-                <p className="text-xs text-slate-500 mb-3">
-                  First substrate echo expected ≈ {card.echoPs.toFixed(2)} ps after the main pulse. {Number.isFinite(numOrNaN(card.gateEnd)) ? '' : 'Set Gate end before it to avoid etalon oscillations in σ.'}
-                </p>
+              <p className="text-xs text-slate-500 mb-3">
+                {card.delayMode === 'measured'
+                  ? 'Measured delay: robust to errors in n and L. Assumes the film adds no delay of its own — right for metallic films (G nearly real); for films with large σ₂ (e.g. Drude semiconductors) use Nominal with accurate n and L.'
+                  : 'Nominal delay: exact only if n and L (or ΔL) are accurate — a 1% thickness error gives a spurious Im G that grows linearly with frequency.'}
+              </p>
+
+              {ok && (
+                <div className="text-xs text-slate-700 bg-slate-50 border border-slate-300 rounded px-3 py-2 mb-3 space-y-1">
+                  <p>
+                    Measured delay Δt = <span className="font-mono">{card.delayPs.toFixed(3)} ps</span> (correlation {card.delayCorr.toFixed(3)})
+                    {card.impliedN != null && <> → n = 1 + cΔt/L = <span className="font-mono">{card.impliedN.toFixed(3)}</span> for L = {card.subThicknessUm} µm</>}
+                    {card.impliedDeltaLUm != null && <> → implied thickness mismatch ΔL = <span className="font-mono">{card.impliedDeltaLUm.toFixed(2)} µm</span></>}
+                    {card.delayMode === 'nominal' && <> · delay used: <span className="font-mono">{card.tauUsedPs.toFixed(3)} ps</span>{Math.abs(card.tauUsedPs - card.delayPs) > 0.01 && <span className="text-amber-700"> (differs from measured by {(1000 * (card.tauUsedPs - card.delayPs)).toFixed(0)} fs)</span>}</>}
+                  </p>
+                  {card.echo && (
+                    <p>
+                      Substrate echo: <span className="font-mono">{card.echo.spacingPs.toFixed(2)} ps</span> after the main pulse ({card.echo.sign < 0 ? 'inverted, ' : ''}correlation {card.echo.corr.toFixed(2)})
+                      {' '}→ n = <span className="font-mono">{card.echo.n.toFixed(3)}</span>, d = <span className="font-mono">{card.echo.dUm.toFixed(0)} µm</span>
+                      {card.echo.corr >= 0.7
+                        ? <button onClick={() => updateCondCard(card.id, { nSub: card.echo.n.toFixed(4), subThicknessUm: card.echo.dUm.toFixed(1) })} className="ml-2 underline underline-offset-2 hover:text-slate-900">use these</button>
+                        : <span className="text-slate-500"> (weak echo — less reliable)</span>}
+                    </p>
+                  )}
+                  {card.echoPs != null && card.window.after >= card.echoPs - 0.5 && (
+                    <p className="text-amber-700">The window after the peak ({card.window.after.toFixed(1)} ps) reaches the substrate echo (≈ {card.echoPs.toFixed(1)} ps) — shorten it to avoid etalon oscillations.</p>
+                  )}
+                </div>
               )}
 
               {card.error ? (
@@ -4252,9 +4455,14 @@ export default function THzAnalyzer() {
                           <ReferenceArea key={i} x1={span[0]} x2={span[1]} fill="#94a3b8" fillOpacity={0.18} stroke="none" ifOverflow="hidden" />
                         ))}
                         <ReferenceLine y={0} stroke="#94a3b8" strokeWidth={1} />
+                        <ReferenceArea x1={card.bandStats.band[0]} x2={card.bandStats.band[1]} fill="#334155" fillOpacity={0.04} stroke="none" ifOverflow="hidden" />
+                        {WATER_VAPOR_LINES.filter((f) => f >= xEff[0] && f <= xEff[1]).map((f) => (
+                          <ReferenceLine key={f} x={f} stroke="#4682b4" strokeOpacity={0.5} strokeDasharray="1 3" strokeWidth={1} />
+                        ))}
                         {mode === 'zoom' && sel.x1 != null && sel.x2 != null && (
                           <ReferenceArea x1={sel.x1} x2={sel.x2} y1={sel.y1} y2={sel.y2} strokeOpacity={0.4} stroke="#334155" fill="#334155" fillOpacity={0.15} />
                         )}
+                        {card.showMagCheck !== false && <Line dataKey="sm" name="|G| magnitude-only" stroke="#b45309" strokeDasharray="1.5 2.5" dot={false} isAnimationActive={false} strokeWidth={1.4} />}
                         <Line dataKey="s1" name="σ₁" stroke={color} dot={false} isAnimationActive={false} strokeWidth={1.6} />
                         <Line dataKey="s2" name="σ₂" stroke="#64748b" strokeDasharray="5 3" dot={false} isAnimationActive={false} strokeWidth={1.4} />
                       </LineChart>
@@ -4263,10 +4471,45 @@ export default function THzAnalyzer() {
                   <div className="flex flex-wrap gap-x-5 gap-y-1 justify-center pt-2 text-xs text-slate-800">
                     <span className="inline-flex items-center gap-1.5"><span className="w-4 inline-block border-t-2" style={{ borderColor: color }} />σ₁ (real)</span>
                     <span className="inline-flex items-center gap-1.5"><span className="w-4 inline-block border-t-2 border-dashed" style={{ borderColor: '#64748b' }} />σ₂ (imaginary)</span>
+                    {card.showMagCheck !== false && <span className="inline-flex items-center gap-1.5"><span className="w-4 inline-block border-t-2 border-dotted" style={{ borderColor: '#b45309' }} />magnitude-only (cross-check)</span>}
                     <span className="inline-flex items-center gap-1.5"><span className="w-4 h-2.5 inline-block" style={{ background: 'rgba(148,163,184,0.35)' }} />reference too weak (unreliable)</span>
+                    <span className="inline-flex items-center gap-1.5"><span className="w-0 h-3 inline-block border-l border-dotted" style={{ borderColor: '#4682b4' }} />water-vapor lines</span>
                   </div>
 
+                  {(() => {
+                    const b = card.bandStats;
+                    const f = card.scale.factor;
+                    const cell = (st, sd = true) => (st ? `${formatSig6(st.mean * f)}${sd ? ` ± ${formatSig6(st.sd * f)}` : ''}` : '—');
+                    return (
+                      <div className="mt-3 overflow-x-auto">
+                        <table className="text-xs">
+                          <thead>
+                            <tr className="text-slate-600 border-b border-slate-400">
+                              <th className="text-left font-normal py-1 pr-4">Band {b.band[0]}–{b.band[1]} THz, water lines masked{b.sig1 ? ` (${b.sig1.count} points)` : ''}</th>
+                              <th className="text-right font-normal py-1 pr-4">σ₁ ({unitLabel})</th>
+                              <th className="text-right font-normal py-1 pr-4">σ₂ ({unitLabel})</th>
+                              <th className="text-right font-normal py-1 pr-4">Magnitude-only ({unitLabel})</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr>
+                              <td className="pr-4 py-1 text-slate-600">mean ± sd</td>
+                              <td className="text-right pr-4 font-mono">{cell(b.sig1)}</td>
+                              <td className="text-right pr-4 font-mono">{cell(b.sig2)}</td>
+                              <td className="text-right pr-4 font-mono">{cell(b.sigMag)}</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                        <p className="text-xs text-slate-500 mt-1">Quality checks for metallic films: σ₂ ≈ 0, flat σ₁, and σ₁ agreeing with the magnitude-only value. A σ₂ that grows linearly with frequency means a leftover delay error.</p>
+                      </div>
+                    );
+                  })()}
+
                   <label className="flex items-center gap-1.5 text-xs text-slate-900 mt-3">
+                    <input type="checkbox" checked={card.showMagCheck !== false} onChange={(e) => updateCondCard(card.id, { showMagCheck: e.target.checked })} className="accent-slate-700" />
+                    Show magnitude-only cross-check
+                  </label>
+                  <label className="flex items-center gap-1.5 text-xs text-slate-900 mt-1">
                     <input type="checkbox" checked={!!card.showTransmission} onChange={(e) => updateCondCard(card.id, { showTransmission: e.target.checked })} className="accent-slate-700" />
                     Show transmission magnitude |T|
                   </label>
