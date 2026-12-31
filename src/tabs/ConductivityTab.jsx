@@ -216,15 +216,15 @@ function FitSummary({ card }) {
           ? <> · τ below <Mono>{(tauLimit * 1000).toPrecision(2)} fs</Mono> (95%) · {thickness} between <Mono>{between[0]}</Mono> and <Mono>{between[1]} µm</Mono></>
           : <> · τ = <Mono>{formatWithError(fit.tau * 1000, errors.tau * 1000)} fs</Mono> · {thickness} = <Mono>{formatWithError(fit.delay * toMicrons, errors.delay * toMicrons)} µm</Mono></>}
       </p>
-      {tauLimit && !poor && <p className="text-slate-500">τ is too short to tell from zero at this noise level. A short τ looks just like a slightly different substrate thickness.</p>}
+      {tauLimit && !poor && <p className="text-slate-500">τ cannot be distinguished from zero at this noise level. A short τ has nearly the same effect as a slightly different substrate thickness.</p>}
       <p className={poor ? 'text-amber-700' : 'text-slate-500'}>
-        The curve misses the data by {percent(fit.misfit)} of |T| on average{Number.isFinite(fit.noise) && <>; noise alone gives {percent(fit.noise)}</>}.
-        {poor && ' So these values can’t be trusted. Look for an echo inside the window, or a film that isn’t a simple Drude metal (σ₁ rising with frequency, for example).'}
+        The RMS deviation between fit and data is {percent(fit.misfit)} of |T|{Number.isFinite(fit.noise) && <>; noise alone accounts for {percent(fit.noise)}</>}.
+        {poor && ' These values are not reliable. Check for a substrate echo inside the window, or for non-Drude behavior of the film (for example, σ₁ rising with frequency).'}
       </p>
       <p className="text-slate-500">
         {isAir
-          ? 'With an air reference, absorption in the substrate counts as part of the film. For τ, a bare substrate is the better reference.'
-          : 'The ± covers noise only. A drift in amplitude between the two scans shifts G₀; more high-frequency loss in one of the two substrates shifts τ.'}
+          ? 'With an air reference, absorption in the substrate is attributed to the film. A bare-substrate reference is preferable for τ.'
+          : 'The ± covers random noise only. An amplitude drift between the two scans shifts G₀; a difference in high-frequency loss between the two substrates shifts τ.'}
       </p>
     </div>
   );
@@ -254,7 +254,7 @@ function BandTable({ card }) {
         {{
           measured: 'Quality checks for metallic films: a flat σ₁, and a measured delay that makes sense for your substrate. σ₂ is no check here: this mode removes the film’s own phase shift along with the delay, so σ₂ comes out near zero for any film.',
           nominal: 'Quality checks for metallic films: a flat σ₁ that agrees with the magnitude-only value. A σ₂ that grows linearly with frequency means a leftover delay error.',
-          fitted: 'Quality checks: the fitted curves follow σ₁ and σ₂ over the whole range, and the thickness is believable for your substrates.',
+          fitted: 'Quality checks: the fitted curves should follow σ₁ and σ₂ over the whole fit range, and the fitted thickness should be plausible for the substrates used.',
         }[card.delayMode]}
       </p>
     </div>
@@ -386,7 +386,7 @@ const ConductivityCard = memo(function ConductivityCard({ card, app, view, trans
         {{
           measured: 'Measured delay: robust to errors in n and L. Assumes the film adds no delay of its own — right for metallic films (G nearly real). For films with large σ₂ (e.g. Drude semiconductors) use Fitted, or Nominal with accurate n and L.',
           nominal: 'Nominal delay: exact only if n and L (or ΔL) are accurate — a 1% thickness error gives a spurious Im G that grows linearly with frequency.',
-          fitted: 'Fitted delay: finds G₀, the scattering time τ and the substrate delay together, so the thickness doesn’t have to be known. For films that behave like a Drude metal, G = G₀ / (1 − iωτ).',
+          fitted: 'Fitted delay: determines G₀, the scattering time τ and the substrate delay together, so the substrate thickness need not be known. For films that follow the Drude model, G = G₀ / (1 − iωτ).',
         }[card.delayMode]}
       </p>
 
