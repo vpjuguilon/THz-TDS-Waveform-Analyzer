@@ -71,15 +71,39 @@ export function computeFFT(time, amplitude, { windowType, zeroPadFactor, timeUni
   const half = paddedLen / 2;
   const freqs = new Array(half);
   const mags = new Array(half);
-  const re = new Array(half);
-  const im = new Array(half);
   for (let k = 0; k < half; k++) {
     freqs[k] = k / (paddedLen * dt); // THz, because dt is in ps
-    re[k] = spectrum[k].re * dt;
-    im[k] = spectrum[k].im * dt;
-    mags[k] = Math.hypot(re[k], im[k]);
+    mags[k] = Math.hypot(spectrum[k].re, spectrum[k].im) * dt;
   }
-  return { freqs, mags, re, im };
+  return { freqs, mags };
+}
+
+// Complex spectrum Σ xₙ e^{-i2πf(start + n·dt)} · dt at any list of frequencies (THz, with times in ps).
+// Used instead of the FFT wherever two traces are compared: both spectra are evaluated at exactly the
+// same frequencies and share one time origin, so scans that start at different times or use different
+// steps can be divided without interpolating anything.
+export function fourierSum(values, start, dt, freqs) {
+  const re = new Array(freqs.length);
+  const im = new Array(freqs.length);
+  for (let k = 0; k < freqs.length; k++) {
+    const w = -2 * Math.PI * freqs[k];
+    const stepRe = Math.cos(w * dt);
+    const stepIm = Math.sin(w * dt);
+    let cRe = Math.cos(w * start);
+    let cIm = Math.sin(w * start);
+    let sumRe = 0;
+    let sumIm = 0;
+    for (let n = 0; n < values.length; n++) {
+      sumRe += values[n] * cRe;
+      sumIm += values[n] * cIm;
+      const next = cRe * stepRe - cIm * stepIm; // rotate by one time step
+      cIm = cRe * stepIm + cIm * stepRe;
+      cRe = next;
+    }
+    re[k] = sumRe * dt;
+    im[k] = sumIm * dt;
+  }
+  return { re, im };
 }
 
 // Converts magnitudes to dB using a floor set RELATIVE to this spectrum's own peak

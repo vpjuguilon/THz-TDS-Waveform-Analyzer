@@ -10,7 +10,7 @@ import { indexToLetters, fmtTip, fmtTipLabel, roundSig, formatSig6, formatAmp, m
 import { validDomain, niceTicks, computeDbYDomain, paddedRange, downsampleXY } from './lib/axis.js';
 import { interpolateSeries, buildLinGrid, ascendingTrace, ARITH_OPS, arithNeedsB, combineWaveforms } from './lib/traces.js';
 import { WATER_VAPOR_LINES, analyzeTrace, computeFFT, toDB } from './lib/spectrum.js';
-import { complexMultiply, complexDivide, unwrapPhase, findTrueSpans, resolveConvSource } from './lib/transfer.js';
+import { combineSpectra, findTrueSpans } from './lib/transfer.js';
 import { C_UM_PER_PS, SUBSTRATE_PRESETS, extractConductivity, estimateIndexFromDelay } from './lib/conductivity.js';
 import { fitSaturationCurve } from './lib/saturation.js';
 import { parseFileText } from './lib/parse.js';
@@ -338,7 +338,6 @@ export default function THzAnalyzer() {
   // --- Tab 3: FFT convolution / deconvolution ---
   const [convCards, setConvCards] = useState([]); // [{ id, name, operation, sourceAId, sourceBId, shadeThresholdDB }]
   const convChartRefsRef = useRef({});
-  const convRawFftCacheRef = useRef(new Map()); // dataset id -> { time, amplitude, settingsKey, freqs, re, im, mags }
   const getConvChartRef = (id) => {
     if (!convChartRefsRef.current[id]) convChartRefsRef.current[id] = { current: null };
     return convChartRefsRef.current[id];
@@ -579,90 +578,10 @@ export default function THzAnalyzer() {
 
   const processingOpts = useMemo(() => ({ windowType, zeroPadFactor, timeUnit }), [windowType, zeroPadFactor, timeUnit]);
 
-  const convResults = useMemo(() => {
-    const resolved = [];
-    convCards.forEach((card) => {
-      if (!card.sourceAId || !card.sourceBId) {
-        resolved.push({ ...card, freqs: null, error: 'Select both Dataset A and Dataset B.' });
-        return;
-      }
-      const sourceA = resolveConvSource(card.sourceAId, datasets, processingOpts, resolved, convRawFftCacheRef.current);
-      const sourceB = resolveConvSource(card.sourceBId, datasets, processingOpts, resolved, convRawFftCacheRef.current);
-      if (!sourceA || !sourceB) {
-        resolved.push({ ...card, freqs: null, error: 'One or both source datasets are missing — reselect.' });
-        return;
-      }
-      const freqHi = Math.min(sourceA.freqs[sourceA.freqs.length - 1], sourceB.freqs[sourceB.freqs.length - 1]);
-      if (!(freqHi > 0)) {
-        resolved.push({ ...card, freqs: null, error: 'No overlapping frequency range between the two sources.' });
-        return;
-      }
-
-      const grid = buildLinGrid(0, freqHi, 2000);
-      const aRe = interpolateSeries(sourceA.freqs, sourceA.re, grid).map((v) => (typeof v === 'number' ? v : 0));
-      const aIm = interpolateSeries(sourceA.freqs, sourceA.im, grid).map((v) => (typeof v === 'number' ? v : 0));
-      const bRe = interpolateSeries(sourceB.freqs, sourceB.re, grid).map((v) => (typeof v === 'number' ? v : 0));
-      const bIm = interpolateSeries(sourceB.freqs, sourceB.im, grid).map((v) => (typeof v === 'number' ? v : 0));
-
-      const resRe = new Array(grid.length);
-      const resIm = new Array(grid.length);
-      const resMag = new Array(grid.length);
-      const rawPhase = new Array(grid.length);
-      for (let i = 0; i < grid.length; i++) {
-        const c = card.operation === 'convolve'
-          ? complexMultiply(aRe[i], aIm[i], bRe[i], bIm[i])
-          : complexDivide(aRe[i], aIm[i], bRe[i], bIm[i]);
-        resRe[i] = c.re;
-        resIm[i] = c.im;
-        resMag[i] = Math.hypot(c.re, c.im);
-        rawPhase[i] = Math.atan2(c.im, c.re);
-      }
-      const magsDB = toDB(resMag);
-      const phase = unwrapPhase(rawPhase);
-
-      const aMag = new Array(grid.length);
-      const bMag = new Array(grid.length);
-      for (let i = 0; i < grid.length; i++) {
-        aMag[i] = Math.hypot(aRe[i], aIm[i]);
-        bMag[i] = Math.hypot(bRe[i], bIm[i]);
-      }
-      const peakAMag = Math.max(...aMag) || 1;
-      const peakBMag = Math.max(...bMag) || 1;
-      // Bins where either operand is numerically negligible relative to its own peak (e.g. the
-      // DC bin, which is always suppressed toward zero by mean-removal before the FFT) produce
-      // meaningless floor-clamp artifacts regardless of operation — exclude these from y-scaling.
-      const degenerateFlags = grid.map((_, i) => aMag[i] < peakAMag * 1e-6 || bMag[i] < peakBMag * 1e-6);
-
-      let unreliableSpans = [];
-      let excludeFlags = degenerateFlags;
-      if (card.operation === 'deconvolve') {
-        const bDB = toDB(bMag);
-        const peakBDB = Math.max(...bDB);
-        const threshold = peakBDB - (Number(card.shadeThresholdDB) || 20);
-        const weakFlags = bDB.map((v) => v < threshold);
-        unreliableSpans = findTrueSpans(grid, weakFlags);
-        excludeFlags = degenerateFlags.map((f, i) => f || weakFlags[i]);
-      }
-      // The y-axis should scale to the trustworthy part of the spectrum only — degenerate/weak
-      // bins can dominate a simple min/max or percentile trim if a large fraction of the
-      // spectrum is affected (not just a rare few outlier bins).
-      const reliableOnly = magsDB.filter((_, i) => !excludeFlags[i]);
-      const scaleMagsDB = reliableOnly.length > 5 ? reliableOnly : magsDB;
-
-      const stride = Math.max(1, Math.floor(grid.length / 1500));
-      const chartData = [];
-      for (let i = 0; i < grid.length; i += stride) chartData.push({ x: grid[i], y: magsDB[i] });
-
-      resolved.push({
-        ...card,
-        freqs: grid, re: resRe, im: resIm, mags: resMag, magsDB, scaleMagsDB, phase,
-        chartData, unreliableSpans,
-        sourceAName: sourceA.name, sourceBName: sourceB.name,
-        error: null,
-      });
-    });
-    return resolved;
-  }, [convCards, datasets, processingOpts]);
+  const convResults = useMemo(
+    () => convCards.map((card, i) => ({ ...card, ...combineSpectra(card, i, { cards: convCards, datasets, opts: processingOpts }) })),
+    [convCards, datasets, processingOpts],
+  );
 
   const convColorFor = (id) => {
     const idx = convResults.findIndex((r) => r.id === id);
