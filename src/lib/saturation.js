@@ -1,5 +1,6 @@
 // Power-dependence tables and the saturation fit (Power Fit tab).
 
+import { emptyPowerRows, newPowerDataset } from './defaults.js';
 import { roundSig } from './format.js';
 import { toNumber } from './units.js';
 
@@ -76,6 +77,19 @@ export function fitSaturationCurve(powers, amps) {
   if (!Number.isFinite(Amax) || !Number.isFinite(Psat) || Psat <= 0) return null;
   return { Amax: Amax * yScale, Psat: Psat * xScale };
 }
+
+// Changes how many rows or datasets are shown. Whatever is beyond the new count is hidden, not deleted:
+// typing 12 passes through 1, which used to wipe every row but the first.
+export function resizePower(power, { numPowers = power.numPowers, numDatasets = power.numDatasets }) {
+  const datasets = power.datasets.map((d) => ({ ...d, rows: [...d.rows, ...emptyPowerRows(Math.max(0, numPowers - d.rows.length))] }));
+  while (datasets.length < numDatasets) datasets.push(newPowerDataset(datasets.length, numPowers));
+  return { ...power, numPowers, numDatasets, datasets };
+}
+
+// The datasets and rows that the current counts leave visible.
+export const shownDatasets = ({ numPowers, numDatasets, datasets }) => (
+  datasets.slice(0, numDatasets).map((d) => ({ ...d, rows: d.rows.slice(0, numPowers) }))
+);
 
 // Pump fluence per pulse, averaged over the spot: F [mJ/cm^2] = 400 * P[mW] / (pi * f_rep[MHz] * d[um]^2).
 // NaN if a laser setting is missing, so an incomplete panel can't produce a wrong fluence.

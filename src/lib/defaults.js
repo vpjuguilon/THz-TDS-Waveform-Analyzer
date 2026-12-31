@@ -44,7 +44,8 @@ export const newPowerDataset = (index, rowCount, fields) => ({
 });
 
 export const defaultPower = () => ({
-  numPowers: 5,
+  numPowers: 5, // rows and datasets shown
+  numDatasets: 1,
   datasets: [newPowerDataset(0, 5)],
   xUnit: 'mW', // or 'fluence'
   showFit: true,

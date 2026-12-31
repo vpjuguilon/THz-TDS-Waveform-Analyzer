@@ -4,10 +4,10 @@ import { useMemo, useRef } from 'react';
 import { CartesianGrid, ComposedChart, Customized, Line, ResponsiveContainer, Scatter, Tooltip, XAxis, YAxis } from 'recharts';
 import { Download, Trash2 } from 'lucide-react';
 import { niceTicks } from '../lib/axis.js';
-import { MARKER_TYPES, emptyPowerRows, isHexColor, newPowerDataset } from '../lib/defaults.js';
+import { MARKER_TYPES, emptyPowerRows, isHexColor } from '../lib/defaults.js';
 import { saveCsv } from '../lib/files.js';
 import { fmtTipLabel, formatSig6 } from '../lib/format.js';
-import { fitSaturationCurve, fluence, peakToPeak, powerCsvRows, powerPoints } from '../lib/saturation.js';
+import { fitSaturationCurve, fluence, peakToPeak, powerCsvRows, powerPoints, resizePower, shownDatasets } from '../lib/saturation.js';
 import { toNumber } from '../lib/units.js';
 import { CheckRow, ColorSwatch, HEADING, HexField, PANEL, SidePanel, SmallButton } from '../components/controls.jsx';
 import { AXIS, ChartBorder, GRID, HoverDots, HoverValues, ImageButtons, LABEL } from '../components/plot.jsx';
@@ -19,9 +19,10 @@ const FIT_STEPS = 60;
 // Points and fit of every dataset, in the plotted unit.
 function fitDatasets(power) {
   const toX = (mw) => (power.xUnit === 'fluence' ? fluence(mw, power) : mw);
-  const highest = Math.max(0, ...power.datasets.flatMap((d) => d.rows.map((r) => toX(toNumber(r.power)))).filter(Number.isFinite));
+  const datasets = shownDatasets(power);
+  const highest = Math.max(0, ...datasets.flatMap((d) => d.rows.map((r) => toX(toNumber(r.power)))).filter(Number.isFinite));
   const axisTop = highest > 0 ? highest * 1.15 : power.xUnit === 'fluence' ? 10 : 80;
-  const curves = power.datasets.map((d) => {
+  const curves = datasets.map((d) => {
     const points = powerPoints(d.rows, toX);
     const fit = fitSaturationCurve(points.map((p) => p.x), points.map((p) => p.y));
     const fitAt = (x) => (fit.Amax * x) / (x + fit.Psat);
@@ -49,7 +50,7 @@ function CountField({ label, value, max, onChange }) {
   );
 }
 
-function DataTable({ dataset, ampLabel, onChange }) {
+function DataTable({ dataset, rowCount, ampLabel, onChange }) {
   const setCell = (index, column, value) => onChange({ rows: dataset.rows.map((r, i) => (i === index ? { ...r, [column]: value } : r)) });
   // A block copied from a spreadsheet fills the table outward from the cell it is pasted into.
   const paste = (e, index, column) => {
@@ -61,7 +62,7 @@ function DataTable({ dataset, ampLabel, onChange }) {
     const rows = dataset.rows.map((r) => ({ ...r }));
     lines.forEach((line, down) => line.split('\t').forEach((cell, across) => {
       const key = COLUMNS[COLUMNS.indexOf(column) + across];
-      if (key && rows[index + down]) rows[index + down][key] = cell.trim();
+      if (key && index + down < rowCount) rows[index + down][key] = cell.trim();
     }));
     onChange({ rows });
   };
@@ -99,7 +100,7 @@ function DataTable({ dataset, ampLabel, onChange }) {
           </tr>
         </thead>
         <tbody>
-          {dataset.rows.map((row, i) => (
+          {dataset.rows.slice(0, rowCount).map((row, i) => (
             <tr key={i} className="border-b border-slate-200">
               {cell(row, i, 'power', '0.0')}
               {cell(row, i, 'min', 'insert value')}
@@ -190,30 +191,15 @@ function PowerPlot({ power, ampLabel, exportImage }) {
 }
 
 export default function PowerFitTab({ app, power, setPower, snapshots }) {
-  const { timeUnit, ampUnit, ampLabel, addError, exportImage } = app;
+  const { timeUnit, ampUnit, ampLabel, exportImage } = app;
   const change = (patch) => setPower((prev) => ({ ...prev, ...patch }));
   const changeDataset = (id, patch) => setPower((prev) => ({ ...prev, datasets: prev.datasets.map((d) => (d.id === id ? { ...d, ...patch } : d)) }));
 
-  const changeNumPowers = (typed) => {
-    const count = Math.max(1, Math.min(200, Math.round(Number(typed)) || 1));
-    setPower((prev) => ({
-      ...prev,
-      numPowers: count,
-      datasets: prev.datasets.map((d) => ({ ...d, rows: [...d.rows, ...emptyPowerRows(count)].slice(0, count) })),
-    }));
+  const changeCount = (key, highest) => (typed) => {
+    const count = Math.max(1, Math.min(highest, Math.round(Number(typed)) || 1));
+    setPower((prev) => resizePower(prev, { [key]: count }));
   };
-  const changeNumDatasets = (typed) => {
-    const count = Math.max(1, Math.min(12, Math.round(Number(typed)) || 1));
-    setPower((prev) => ({
-      ...prev,
-      datasets: Array.from({ length: count }, (_, i) => prev.datasets[i] || newPowerDataset(i, prev.numPowers)),
-    }));
-  };
-
-  const exportCsv = () => {
-    if (!power.datasets.length) { addError('No datasets to export.'); return; }
-    saveCsv(powerCsvRows(power.datasets, power, ampLabel), 'thz_power_dependence.csv');
-  };
+  const datasets = power.datasets.slice(0, power.numDatasets);
 
   const xUnitChoice = (value, label) => (
     <label className="flex items-center gap-1.5 text-slate-900">
@@ -243,11 +229,11 @@ export default function PowerFitTab({ app, power, setPower, snapshots }) {
 
         <SidePanel title="Dataset settings">
           <div className="grid grid-cols-2 gap-2 text-xs">
-            <CountField label="Number of powers" value={power.numPowers} max={200} onChange={changeNumPowers} />
-            <CountField label="Number of datasets" value={power.datasets.length} max={12} onChange={changeNumDatasets} />
+            <CountField label="Number of powers" value={power.numPowers} max={200} onChange={changeCount('numPowers', 200)} />
+            <CountField label="Number of datasets" value={power.numDatasets} max={12} onChange={changeCount('numDatasets', 12)} />
           </div>
           <div className="space-y-1.5 max-h-96 overflow-y-auto pr-1">
-            {power.datasets.map((d) => (
+            {datasets.map((d) => (
               <div key={d.id} className="rounded bg-white border border-slate-400 px-2 py-1.5 space-y-1">
                 <div className="flex items-center gap-2">
                   <ColorSwatch color={d.color} onChange={(color) => changeDataset(d.id, { color })} title="Pick color" />
@@ -289,10 +275,10 @@ export default function PowerFitTab({ app, power, setPower, snapshots }) {
           <p className={HEADING}>
             Data tables <span className="normal-case tracking-normal text-slate-500">· amplitudes in {ampLabel} (set in TDS &amp; FFT; changing the unit converts these values)</span>
           </p>
-          <SmallButton icon={Download} onClick={exportCsv} className="bg-white">Export CSV</SmallButton>
+          <SmallButton icon={Download} onClick={() => saveCsv(powerCsvRows(shownDatasets(power), power, ampLabel), 'thz_power_dependence.csv')} className="bg-white">Export CSV</SmallButton>
         </div>
 
-        {power.datasets.map((d) => <DataTable key={d.id} dataset={d} ampLabel={ampLabel} onChange={(patch) => changeDataset(d.id, patch)} />)}
+        {datasets.map((d) => <DataTable key={d.id} dataset={d} rowCount={power.numPowers} ampLabel={ampLabel} onChange={(patch) => changeDataset(d.id, patch)} />)}
 
         <PowerPlot power={power} ampLabel={ampLabel} exportImage={exportImage} />
       </div>

@@ -4,6 +4,7 @@
 import { ARITH_OPS } from './traces.js';
 import { AMP_UNITS, toNumber } from './units.js';
 import { sortByTime } from './parse.js';
+import { shownDatasets } from './saturation.js';
 import {
   MARKER_TYPES, isHexColor, newConductivityCard, newConvolutionCard, newDataset, newMathCard, newPowerDataset, paletteColor,
 } from './defaults.js';
@@ -31,8 +32,8 @@ export function buildSession({ name, datasets, settings, views, snapshots, power
     },
     snapshots,
     powerDependence: {
-      numPowers: power.numPowers, numPowerDatasets: power.datasets.length,
-      datasets: power.datasets.map(({ name: label, color, marker, rows }) => ({ name: label, color, marker, rows })),
+      numPowers: power.numPowers, numPowerDatasets: power.numDatasets,
+      datasets: shownDatasets(power).map(({ name: label, color, marker, rows }) => ({ name: label, color, marker, rows })),
       powerXUnit: power.xUnit, showPowerFit: power.showFit,
       laserRepRate: power.repRate, laserPulseDuration: power.pulseDuration, laserSpotDiameter: power.spotDiameter,
     },
@@ -71,6 +72,7 @@ function readPower(saved) {
   const numPowers = saved.numPowers || saved.datasets[0].rows?.length || 5;
   const power = {
     numPowers,
+    numDatasets: saved.datasets.length,
     datasets: saved.datasets.map((d, i) => newPowerDataset(i, numPowers, {
       ...(d.name && { name: d.name }), ...(d.color && { color: d.color }),
       ...(MARKER_TYPES.includes(d.marker) && { marker: d.marker }), ...(Array.isArray(d.rows) && { rows: d.rows }),

@@ -35,6 +35,10 @@ export function niceTicks(min, max, count = 7) {
   return ticks.length >= 2 ? ticks : [min, max];
 }
 
+// Constant data still vary by rounding errors (about 1e-16 of their size). Scaling an axis to those would
+// blow them up to full height, so they count as flat.
+const isFlat = (lo, hi) => hi - lo <= 1e-9 * Math.max(Math.abs(lo), Math.abs(hi));
+
 // Automatic range for a dB axis. A few bins can dip to a floor near zero magnitude that says nothing about
 // the data, so the lowest 3% of values don't count.
 export function computeDbYDomain(magsDB) {
@@ -42,7 +46,7 @@ export function computeDbYDomain(magsDB) {
   const vals = magsDB.slice().sort((a, b) => a - b);
   const lo = vals[Math.max(0, Math.floor(0.03 * (vals.length - 1)))];
   const hi = vals[vals.length - 1];
-  const pad = (hi - lo) * 0.1 || 1;
+  const pad = isFlat(lo, hi) ? 1 : (hi - lo) * 0.1;
   return [lo - pad, hi + pad];
 }
 
@@ -50,7 +54,7 @@ export function paddedRange(seriesList) {
   let lo = Infinity, hi = -Infinity;
   seriesList.forEach((ys) => ys.forEach((v) => { if (v < lo) lo = v; if (v > hi) hi = v; }));
   if (!Number.isFinite(lo)) return [-1, 1];
-  const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.1 || 1;
+  const pad = isFlat(lo, hi) ? Math.abs(hi) * 0.1 || 1 : (hi - lo) * 0.08;
   return [lo - pad, hi + pad];
 }
 
