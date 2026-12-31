@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fitSaturationCurve } from '../src/lib/saturation.js';
+import { fitSaturationCurve, fluence, powerCsvRows, powerPoints } from '../src/lib/saturation.js';
 import { closeTo } from './signals.js';
 
 const model = (P, Amax, Psat) => P.map((p) => (Amax * p) / (p + Psat));
@@ -24,4 +24,31 @@ test('noisy data give the least-squares answer found by scipy.optimize.least_squ
 test('fewer than two usable points give no fit', () => {
   assert.equal(fitSaturationCurve([10], [1]), null);
   assert.equal(fitSaturationCurve([0, 0, 10], [0, 0, 1]), null);
+});
+
+const row = (power, amplitude) => ({ power: String(power), min: String(-amplitude / 2), max: String(amplitude / 2) });
+const fitRows = (rows) => { const pts = powerPoints(rows); return fitSaturationCurve(pts.map((p) => p.x), pts.map((p) => p.y)); };
+
+test('rows that are not filled in are left out of the plot and the fit', () => {
+  const rows = [10, 20, 30, 40].map((p) => row(p, (5 * p) / (p + 30)));
+  const unfinished = [{ power: '50', min: '', max: '' }, { power: '60', min: '', max: '1.5' }, { power: '', min: '', max: '' }, { power: 'n/a', min: '0', max: '1' }];
+  assert.equal(powerPoints([...rows, ...unfinished]).length, 4);
+  assert.ok(relative(fitRows([...rows, ...unfinished]).Psat, 30, 1e-5)); // blanks used to count as 0 and gave 1.4
+  assert.deepEqual(powerPoints([{ power: '0', min: '0', max: '0' }]), [{ x: 0, y: 0 }]); // a typed zero still counts
+});
+
+test('the exported table pairs each dataset with its own powers', () => {
+  const datasets = [{ name: 'A', rows: [row(10, 1), row(20, 2)] }, { name: 'B', rows: [row(5, 3), { power: '15', min: '', max: '' }] }];
+  const [header, first, second] = powerCsvRows(datasets, { repRate: 1, spotDiameter: 150 }, 'µV');
+  assert.deepEqual(header.slice(3), ['B: Power (mW)', 'B: Fluence (mJ/cm2)', 'B: Peak-to-peak (µV)']);
+  assert.equal(first[3], 5);
+  assert.equal(first[5], 3);
+  assert.deepEqual([second[3], second[5]], [15, '']);
+});
+
+test('fluence: 100 mW at 80 MHz in a 100 µm spot is 0.0159 mJ/cm²', () => {
+  const byHand = (0.1 / 80e6) * 1e3 / (Math.PI * 0.005 ** 2); // pulse energy (mJ) over spot area (cm²)
+  assert.ok(relative(fluence(100, { repRate: 80, spotDiameter: 100 }), byHand, 1e-9));
+  assert.ok(relative(fluence(100, { repRate: '80', spotDiameter: '100' }), byHand, 1e-9)); // as typed
+  assert.ok(Number.isNaN(fluence(100, { repRate: '', spotDiameter: 100 })));
 });

@@ -5,15 +5,15 @@ import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceArea, ReferenceLine, Customized, ComposedChart, Scatter,
 } from 'recharts';
 import { Upload, Trash2, Eye, EyeOff, Sparkles, X, Download, ZoomIn, Move, RotateCcw, Pencil, Camera, GripVertical, Send, Check } from 'lucide-react';
-import { AMP_UNITS, ampFactorOf, scaleNumericString } from './lib/units.js';
+import { AMP_UNITS, ampFactorOf, scaleNumericString, toNumber } from './lib/units.js';
 import { indexToLetters, fmtTip, fmtTipLabel, roundSig, formatSig6, formatAmp, makeAmpTickFormatter, makeStepTickFormatter } from './lib/format.js';
 import { validDomain, niceTicks, computeDbYDomain, paddedRange, downsampleXY } from './lib/axis.js';
 import { interpolateSeries, buildLinGrid, ascendingTrace, ARITH_OPS, arithNeedsB, combineWaveforms } from './lib/traces.js';
 import { WATER_VAPOR_LINES, analyzeTrace, computeFFT, toDB } from './lib/spectrum.js';
 import { combineSpectra, findTrueSpans } from './lib/transfer.js';
 import { C_UM_PER_PS, SUBSTRATE_PRESETS, extractConductivity, estimateIndexFromDelay } from './lib/conductivity.js';
-import { fitSaturationCurve } from './lib/saturation.js';
-import { parseFileText } from './lib/parse.js';
+import { fitSaturationCurve, fluence, peakToPeak, powerCsvRows, powerPoints } from './lib/saturation.js';
+import { parseFileText, sortByTime } from './lib/parse.js';
 import { saveFile, exportCsvGrid } from './lib/files.js';
 import { exportChart } from './lib/exportChart.js';
 
@@ -236,13 +236,8 @@ export default function THzAnalyzer() {
   const [laserPulseDuration, setLaserPulseDuration] = useState(100); // fs (not used in fluence itself — reserved for a future intensity mode)
   const [laserSpotDiameter, setLaserSpotDiameter] = useState(2); // um
 
-  // Fluence [mJ/cm^2] = 400 * P[mW] / (pi * f_rep[MHz] * d[um]^2)
-  const convertPowerX = (mw) => {
-    if (powerXUnit !== 'fluence') return mw;
-    const rep = Number(laserRepRate), d = Number(laserSpotDiameter);
-    if (!Number.isFinite(mw) || !Number.isFinite(rep) || !Number.isFinite(d) || rep <= 0 || d <= 0) return NaN;
-    return (400 * mw) / (Math.PI * rep * d * d);
-  };
+  const laser = { repRate: laserRepRate, spotDiameter: laserSpotDiameter };
+  const convertPowerX = (mw) => (powerXUnit === 'fluence' ? fluence(mw, laser) : mw);
 
   const handleNumPowersChange = (n) => {
     const count = Math.max(1, Math.min(200, Math.round(Number(n)) || 1));
@@ -308,30 +303,7 @@ export default function THzAnalyzer() {
 
   const exportPowerDependenceCsv = () => {
     if (!powerDatasets.length) { addError('No datasets to export.'); return; }
-    const rep = Number(laserRepRate), dia = Number(laserSpotDiameter);
-    const toFluence = (mw) => {
-      if (!Number.isFinite(mw) || !Number.isFinite(rep) || !Number.isFinite(dia) || rep <= 0 || dia <= 0) return NaN;
-      return (400 * mw) / (Math.PI * rep * dia * dia);
-    };
-    const header = ['Power (mW)', 'Fluence (mJ/cm2)', ...powerDatasets.map((d) => `${d.name} (peak-to-peak, ${ampLabel})`)];
-    const rows = [];
-    for (let i = 0; i < numPowers; i++) {
-      const refRow = powerDatasets[0] && powerDatasets[0].rows[i];
-      const mw = refRow ? Number(refRow.power) : NaN;
-      const fl = toFluence(mw);
-      const row = [
-        Number.isFinite(mw) ? roundSig(mw) : (refRow ? refRow.power : ''),
-        Number.isFinite(fl) ? roundSig(fl) : '',
-      ];
-      powerDatasets.forEach((ds) => {
-        const r = ds.rows[i];
-        const min = r ? Number(r.min) : NaN;
-        const max = r ? Number(r.max) : NaN;
-        row.push(Number.isFinite(min) && Number.isFinite(max) ? roundSig(max - min) : '');
-      });
-      rows.push(row);
-    }
-    const csv = Papa.unparse([header, ...rows]);
+    const csv = Papa.unparse(powerCsvRows(powerDatasets, laser, ampLabel));
     saveFile(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'thz_power_dependence.csv', 'CSV file', 'text/csv', ['.csv']);
   };
 
@@ -846,12 +818,10 @@ export default function THzAnalyzer() {
   };
   const updateCondCard = (id, patch) => setCondCards((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
 
-  const numOrNaN = (v) => (typeof v === 'string' && v.trim() === '' ? NaN : Number(v));
-
   // Conversion from sheet conductance (S) to the displayed unit. Returns null if not possible.
   const condScale = (unit, filmThicknessNm) => {
     if (unit === 'sheet') return { factor: 1e3, label: 'mS', title: 'Sheet conductance' };
-    const d = numOrNaN(filmThicknessNm);
+    const d = toNumber(filmThicknessNm);
     if (!(d > 0)) return null;
     return { factor: 1 / (d * 1e-7), label: 'S/cm', title: 'Conductivity' }; // d in nm → cm
   };
@@ -864,14 +834,14 @@ export default function THzAnalyzer() {
     const res = extractConductivity({
       sample, reference,
       refType: card.refType,
-      nSub: numOrNaN(card.nSub),
-      subThicknessUm: numOrNaN(card.subThicknessUm),
-      deltaLUm: numOrNaN(card.deltaLUm) || 0,
+      nSub: toNumber(card.nSub),
+      subThicknessUm: toNumber(card.subThicknessUm),
+      deltaLUm: toNumber(card.deltaLUm) || 0,
       delayMode: card.delayMode,
-      winBeforePs: numOrNaN(card.winBeforePs), winAfterPs: numOrNaN(card.winAfterPs),
-      bandLo: numOrNaN(card.bandLo), bandHi: numOrNaN(card.bandHi),
+      winBeforePs: toNumber(card.winBeforePs), winAfterPs: toNumber(card.winAfterPs),
+      bandLo: toNumber(card.bandLo), bandHi: toNumber(card.bandHi),
       zeroPadFactor: Number(zeroPadFactor) || 1, timeUnit,
-      shadeThresholdDB: numOrNaN(card.shadeThresholdDB),
+      shadeThresholdDB: toNumber(card.shadeThresholdDB),
     });
     if (res.error) return { ...card, error: res.error };
     if (condSignConv === 'numpy') {
@@ -900,7 +870,7 @@ export default function THzAnalyzer() {
     const inX = (i) => res.freqs[i] >= autoX[0] && res.freqs[i] <= autoX[1] && !res.unreliable[i];
     const autoY = paddedRange([s1.filter((_, i) => inX(i)), s2.filter((_, i) => inX(i))]);
     const autoTY = paddedRange([res.Tmag.filter((_, i) => inX(i))]);
-    const nS = numOrNaN(card.nSub), Ls = numOrNaN(card.subThicknessUm);
+    const nS = toNumber(card.nSub), Ls = toNumber(card.subThicknessUm);
     const echoPs = res.echo ? res.echo.spacingPs : (nS >= 1 && Ls > 0 ? (2 * nS * Ls) / C_UM_PER_PS : null);
     return {
       ...card, ...res, s1, s2, scale, chartData, tChartData, autoX, autoY, autoTY, echoPs,
@@ -920,7 +890,7 @@ export default function THzAnalyzer() {
     const sub = datasets.find((d) => d.id === card.idxSubId);
     const air = datasets.find((d) => d.id === card.idxAirId);
     if (!sub || !air) { setCondIndexStatus((p) => ({ ...p, [card.id]: 'Select a bare-substrate trace and an air trace.' })); return; }
-    const est = estimateIndexFromDelay(sub, air, numOrNaN(card.subThicknessUm), timeUnit);
+    const est = estimateIndexFromDelay(sub, air, toNumber(card.subThicknessUm), timeUnit);
     if (est.error) { setCondIndexStatus((p) => ({ ...p, [card.id]: est.error })); return; }
     updateCondCard(card.id, { nSub: est.n.toFixed(4) });
     setCondIndexStatus((p) => ({ ...p, [card.id]: `n = ${est.n.toFixed(4)} from a ${est.delayPs.toFixed(3)} ps delay (group index; assumes little dispersion).` }));
@@ -928,7 +898,7 @@ export default function THzAnalyzer() {
 
   const exportCondCsv = (r) => {
     if (!r || r.error) { addError('Nothing to export for this card yet.'); return; }
-    const d = numOrNaN(r.filmThicknessNm);
+    const d = toNumber(r.filmThicknessNm);
     const bulk = d > 0 ? 1 / (d * 1e-7) : null;
     const conv = condSignConv === 'numpy' ? 'numpy e^{+iwt}' : 'physics e^{-iwt}';
     const header = ['Frequency (THz)', 'Re T', 'Im T', '|T|', 'Phase T (rad)', 'sigma1 sheet (S)', `sigma2 sheet (S) [${conv}]`, 'G magnitude-only (S)'];
@@ -997,7 +967,7 @@ export default function THzAnalyzer() {
         }
         setDatasets((prev) => [...prev, {
           id: `${file.name}_${Date.now()}_${Math.random().toString(36).slice(2)}`,
-          name: file.name.replace(/\.(csv|txt)$/i, ''),
+          name: file.name.replace(/\.(csv|txt|dat)$/i, ''),
           color: COLORS[prev.length % COLORS.length],
           visible: true,
           width: 1.4,
@@ -1168,8 +1138,7 @@ export default function THzAnalyzer() {
           color: d.color || COLORS[i % COLORS.length],
           visible: d.visible !== false,
           width: d.width || 1.4,
-          time: Array.isArray(d.time) ? d.time : [],
-          amplitude: Array.isArray(d.amplitude) ? d.amplitude : [],
+          ...sortByTime(Array.isArray(d.time) ? d.time : [], Array.isArray(d.amplitude) ? d.amplitude : []),
         }));
         fftCacheRef.current.clear();
         setDatasets(restored);
@@ -1212,9 +1181,11 @@ export default function THzAnalyzer() {
           })));
           if (pd.powerXUnit === 'fluence' || pd.powerXUnit === 'mW') setPowerXUnit(pd.powerXUnit);
           setShowPowerFit(pd.showPowerFit !== false); // older sessions lack the field → default to shown
-          if (typeof pd.laserRepRate === 'number') setLaserRepRate(pd.laserRepRate);
-          if (typeof pd.laserPulseDuration === 'number') setLaserPulseDuration(pd.laserPulseDuration);
-          if (typeof pd.laserSpotDiameter === 'number') setLaserSpotDiameter(pd.laserSpotDiameter);
+          // Stored as typed, so these are often strings ("150"). Requiring numbers here used to bring back
+          // the defaults on load and change the fluence axis without warning.
+          if (pd.laserRepRate != null) setLaserRepRate(pd.laserRepRate);
+          if (pd.laserPulseDuration != null) setLaserPulseDuration(pd.laserPulseDuration);
+          if (pd.laserSpotDiameter != null) setLaserSpotDiameter(pd.laserSpotDiameter);
         }
 
         const conv = session.convolution;
@@ -1385,7 +1356,7 @@ export default function THzAnalyzer() {
   const powerAxisTop = useMemo(() => {
     let maxX = 0;
     powerDatasets.forEach((ds) => ds.rows.forEach((r) => {
-      const x = convertPowerX(Number(r.power));
+      const x = convertPowerX(toNumber(r.power));
       if (Number.isFinite(x) && x > maxX) maxX = x;
     }));
     if (!(maxX > 0)) return powerXUnit === 'fluence' ? 10 : 80;
@@ -1394,11 +1365,7 @@ export default function THzAnalyzer() {
 
   const powerPlotData = useMemo(() => {
     return powerDatasets.map((ds) => {
-      const points = ds.rows
-        .map((r) => ({ power: Number(r.power), min: Number(r.min), max: Number(r.max) }))
-        .filter((r) => Number.isFinite(r.power) && Number.isFinite(r.min) && Number.isFinite(r.max))
-        .map((r) => ({ x: convertPowerX(r.power), y: r.max - r.min }))
-        .filter((p) => Number.isFinite(p.x));
+      const points = powerPoints(ds.rows, convertPowerX);
       const fit = fitSaturationCurve(points.map((p) => p.x), points.map((p) => p.y));
       let fitLine = [];
       if (fit) {
@@ -1564,7 +1531,7 @@ export default function THzAnalyzer() {
               </button>
             </div>
             <input
-              ref={fileInputRef} type="file" multiple accept=".csv,.txt" className="hidden"
+              ref={fileInputRef} type="file" multiple accept=".csv,.txt,.dat" className="hidden"
               onChange={(e) => { handleFiles(e.target.files); e.target.value = null; }}
             />
 
@@ -2324,8 +2291,7 @@ export default function THzAnalyzer() {
                 </thead>
                 <tbody>
                   {ds.rows.map((row, i) => {
-                    const min = Number(row.min), max = Number(row.max);
-                    const p2p = Number.isFinite(min) && Number.isFinite(max) ? max - min : null;
+                    const p2p = peakToPeak(row);
                     return (
                       <tr key={i} className="border-b border-slate-200">
                         <td className="text-right pr-4 py-1">
@@ -2355,7 +2321,7 @@ export default function THzAnalyzer() {
                             placeholder="insert value"
                           />
                         </td>
-                        <td className="text-right font-mono text-xs text-slate-700">{p2p != null ? formatSig6(p2p) : '—'}</td>
+                        <td className="text-right font-mono text-xs text-slate-700">{formatSig6(p2p)}</td>
                       </tr>
                     );
                   })}

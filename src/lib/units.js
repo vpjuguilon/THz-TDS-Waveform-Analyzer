@@ -21,3 +21,9 @@ export function scaleNumericString(str, ratio) {
   if (!Number.isFinite(n)) return str;
   return String(Number((n * ratio).toPrecision(12)));
 }
+
+// Number typed into a field or table cell. A blank cell is "not filled in" (NaN), not 0.
+export function toNumber(value) {
+  if (value == null || (typeof value === 'string' && value.trim() === '')) return NaN;
+  return Number(value);
+}

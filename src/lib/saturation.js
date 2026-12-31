@@ -1,4 +1,7 @@
-// Saturation fit (Power Fit tab).
+// Power-dependence tables and the saturation fit (Power Fit tab).
+
+import { roundSig } from './format.js';
+import { toNumber } from './units.js';
 
 // Fits amplitude(P) = Amax * P / (P + Psat) via damped Gauss-Newton (Levenberg-Marquardt style).
 // Only 2 free parameters, so a hand-rolled solver is simple and fast enough for this data size.
@@ -72,4 +75,37 @@ export function fitSaturationCurve(powers, amps) {
 
   if (!Number.isFinite(Amax) || !Number.isFinite(Psat) || Psat <= 0) return null;
   return { Amax: Amax * yScale, Psat: Psat * xScale };
+}
+
+// Pump fluence per pulse, averaged over the spot: F [mJ/cm^2] = 400 * P[mW] / (pi * f_rep[MHz] * d[um]^2).
+// NaN if a laser setting is missing, so an incomplete panel can't produce a wrong fluence.
+export function fluence(powerMw, { repRate, spotDiameter }) {
+  const rep = toNumber(repRate);
+  const d = toNumber(spotDiameter);
+  if (!Number.isFinite(powerMw) || !(rep > 0) || !(d > 0)) return NaN;
+  return (400 * powerMw) / (Math.PI * rep * d * d);
+}
+
+// Peak-to-peak amplitude of a table row, or NaN if min or max is not filled in.
+export const peakToPeak = (row) => toNumber(row.max) - toNumber(row.min);
+
+// Complete rows as { x, y } points; `toX` converts power to the plotted unit.
+export function powerPoints(rows, toX = (mw) => mw) {
+  return rows
+    .map((row) => ({ x: toX(toNumber(row.power)), y: peakToPeak(row) }))
+    .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+}
+
+// Rows of the exported CSV. Every dataset gets its own power and fluence columns, because datasets need
+// not share the same powers.
+export function powerCsvRows(datasets, laser, amplitudeLabel) {
+  const header = datasets.flatMap((d) => [`${d.name}: Power (mW)`, `${d.name}: Fluence (mJ/cm2)`, `${d.name}: Peak-to-peak (${amplitudeLabel})`]);
+  const cell = (v) => (Number.isFinite(v) ? roundSig(v) : '');
+  const count = Math.max(...datasets.map((d) => d.rows.length));
+  const body = Array.from({ length: count }, (_, i) => datasets.flatMap((d) => {
+    const row = d.rows[i] || {};
+    const power = toNumber(row.power);
+    return [cell(power), cell(fluence(power, laser)), cell(peakToPeak(row))];
+  }));
+  return [header, ...body];
 }
