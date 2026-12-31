@@ -3,14 +3,11 @@
 // the kernel e^{-i2πft}, like numpy's FFT, which gives the complex conjugate of that convention, so the
 // measured ratio is conjugated before the formulas are applied.
 
+import { fitDrude } from './drude.js';
 import { WATER_VAPOR_LINES, fourierSum, nextPow2, pulseIndex, timeAxis, toDB } from './spectrum.js';
 import { ascendingTrace, resampleOnCommonGrid } from './traces.js';
 import { complexDivide, continuousPhase } from './transfer.js';
-import { UNIT_TO_PS } from './units.js';
-
-export const Z0_OHM = 376.730313668; // impedance of free space
-
-export const C_UM_PER_PS = 299.792458; // speed of light in µm/ps
+import { C_UM_PER_PS, UNIT_TO_PS, Z0_OHM } from './units.js';
 
 // Approximate THz refractive indices of common substrates (check literature for your wafer).
 export const SUBSTRATE_PRESETS = [
@@ -96,19 +93,34 @@ function pulseDelay(reference, sample, pulseTime) {
   return found && { delay: found.lag * dt, corr: found.corr };
 }
 
+// Standard deviation of the noise in a baseline-corrected trace, from the samples before time `until`.
+// NaN if there are too few of them to tell.
+function noiseLevel(trace, until) {
+  const count = Math.min(trace.values.length, Math.ceil((until - trace.start) / trace.dt));
+  if (count < 10) return NaN;
+  return Math.sqrt(trace.values.slice(0, count).reduce((sum, v) => sum + v * v, 0) / (count - 1));
+}
+
 // Spectrum of the part of a trace inside a Tukey window that starts `before` ps ahead of time `centre`
-// and ends `after` ps behind it.
+// and ends `after` ps behind it. White noise with standard deviation σ in the trace gives the spectrum
+// an RMS noise of σ · noiseGain.
 function windowedSpectrum(trace, centre, { before, after, alpha }, freqs) {
   const first = Math.max(0, Math.ceil((centre - before - trace.start) / trace.dt));
   const last = Math.min(trace.values.length - 1, Math.floor((centre + after - trace.start) / trace.dt));
   const start = trace.start + first * trace.dt;
   const values = [];
+  let energy = 0;
   for (let i = first; i <= last; i++) {
     const t = trace.start + i * trace.dt;
-    values.push(trace.values[i] * tukeyWeight((t - (centre - before)) / (before + after), alpha));
+    const weight = tukeyWeight((t - (centre - before)) / (before + after), alpha);
+    values.push(trace.values[i] * weight);
+    energy += weight * weight;
   }
-  return fourierSum(values, start, trace.dt, freqs);
+  return { ...fourierSum(values, start, trace.dt, freqs), noiseGain: trace.dt * Math.sqrt(energy) };
 }
+
+// Transmission of the substrate without a film, relative to the reference (first pulse, without its delay).
+const bareTransmission = (n, refType) => (refType === 'air' ? (4 * n) / (n + 1) ** 2 : 1);
 
 // Sheet conductance G (S) from a transmission T whose substrate delay (ps) is known.
 // Substrate reference: G = (1+n)/Z0 · (e^{iωΔt}/T − 1). Air reference: G = (4n/(n+1) · e^{iωΔt}/T − (1+n))/Z0.
@@ -118,8 +130,35 @@ function sheetConductance(f, tRe, tIm, delay, n, refType) {
   const s = Math.sin(2 * Math.PI * f * delay);
   const qRe = (c * tRe + s * tIm) / abs2; // e^{iωΔt}/T
   const qIm = (s * tRe - c * tIm) / abs2;
-  const gain = refType === 'air' ? (4 * n) / (n + 1) : 1 + n;
+  const gain = bareTransmission(n, refType) * (1 + n);
   return { g1: (gain * qRe - (1 + n)) / Z0_OHM, g2: (gain * qIm) / Z0_OHM, magnitudeOnly: (gain / Math.sqrt(abs2) - (1 + n)) / Z0_OHM };
+}
+
+// Drude fit between the frequencies range[0] and range[1], taken 1 / (window length) apart: anything closer
+// would not be an independent measurement. The noise of each point follows from the baseline before the
+// pulse, which ends at `quietUntil`.
+function fitFilm({ reference, sample, pulseTime, delay, window, quietUntil, range, n, refType }) {
+  const spacing = 1 / (window.before + window.after);
+  const freqs = [];
+  for (let k = Math.ceil(range[0] / spacing - 1e-6); k * spacing <= range[1] + 1e-6; k++) if (k > 0) freqs.push(k * spacing);
+  if (freqs.length < 6) return { error: 'Too few independent frequencies for the Drude fit — widen the fit range or lengthen the window.' };
+  const R = windowedSpectrum(reference, pulseTime, window, freqs);
+  const S = windowedSpectrum(sample, pulseTime + delay, window, freqs);
+  const noiseKnown = noiseLevel(reference, quietUntil) > 0 && noiseLevel(sample, quietUntil) > 0;
+  const noiseR = R.noiseGain * (noiseKnown ? noiseLevel(reference, quietUntil) : 1);
+  const noiseS = S.noiseGain * (noiseKnown ? noiseLevel(sample, quietUntil) : 1);
+  const points = freqs.map((f, k) => {
+    const t = complexDivide(S.re[k], S.im[k], R.re[k], R.im[k]);
+    const relativeNoise = Math.hypot(noiseR / Math.hypot(R.re[k], R.im[k]), noiseS / Math.hypot(S.re[k], S.im[k]));
+    return { f, re: t.re, im: -t.im, sigma: (Math.hypot(t.re, t.im) * relativeNoise) / Math.SQRT2 };
+  });
+  const guesses = points.map(({ f, re, im }) => sheetConductance(f, re, im, delay, n, refType).magnitudeOnly);
+  const fit = fitDrude({
+    points, n, noiseKnown, A: bareTransmission(n, refType) * (1 + n),
+    start: { G0: guesses.reduce((a, b) => a + b, 0) / guesses.length, delay },
+  });
+  if (!fit) return { error: 'The Drude fit did not converge — check the traces and the fit range.' };
+  return { ...fit, from: freqs[0], to: freqs[freqs.length - 1], count: freqs.length };
 }
 
 // Returns sheet conductance G = σ1 + iσ2 (in S) per frequency, plus transmission and diagnostics.
@@ -131,16 +170,17 @@ function sheetConductance(f, tRe, tIm, delay, n, refType) {
 //   4. Both spectra evaluated at the same frequencies from the traces' own time stamps (fourierSum), so
 //      the scans may start at different times or use different steps. The phase of T = S/R is the delay.
 //   5. The substrate delay is removed with e^{iωΔt}, using the measured Δt (delayMode 'measured',
-//      default) or (n−1)L/c from nominal values ('nominal').
+//      default), (n−1)L/c from nominal values ('nominal'), or the Δt of a Drude fit ('fitted').
 //      Measured is robust to errors in n and L, which otherwise create a spurious Im G that
 //      grows linearly with frequency. It also removes the film's own phase shift, so σ2 comes out near
 //      zero whatever the film; σ1 of metal films is hardly affected.
+//      Fitted finds Δt together with G0 and τ (see drude.js), which keeps the film's own phase.
 //   6. Magnitude-only G (ignores phase) as a cross-check, and water-masked band averages.
 // refType 'substrate': reference is the bare substrate (Δt ≈ (n−1)ΔL/c for a thickness mismatch).
 // refType 'air':       reference is an empty beam path (Δt ≈ (n−1)L/c).
 export function extractConductivity(p) {
   const { refType, nSub: n, subThicknessUm, deltaLUm, zeroPadFactor, timeUnit, shadeThresholdDB } = p;
-  const delayMode = p.delayMode === 'nominal' ? 'nominal' : 'measured';
+  const delayMode = ['nominal', 'fitted'].includes(p.delayMode) ? p.delayMode : 'measured';
   const window = {
     before: p.winBeforePs > 0 ? p.winBeforePs : 3.5,
     after: p.winAfterPs > 0 ? p.winAfterPs : 8,
@@ -177,7 +217,23 @@ export function extractConductivity(p) {
   const threshold = refPeakDB - (Number.isFinite(shadeThresholdDB) ? shadeThresholdDB : 20);
 
   const nominalDelay = ((n - 1) * (refType === 'air' ? subThicknessUm : (Number.isFinite(deltaLUm) ? deltaLUm : 0))) / C_UM_PER_PS;
-  const tauUsedPs = delayMode === 'measured' ? delayPs : nominalDelay;
+  let fit = null;
+  if (delayMode === 'fitted') {
+    // Unless given, the range is the unbroken stretch around the reference's peak that is strong enough,
+    // from 1.5 cycles per window upwards.
+    const strongest = refDB.indexOf(refPeakDB);
+    let from = strongest;
+    let to = strongest;
+    while (from > 0 && refDB[from - 1] >= threshold) from--;
+    while (to < freqs.length - 1 && refDB[to + 1] >= threshold) to++;
+    const range = [
+      p.fitLo > 0 ? p.fitLo : Math.max(freqs[from], 1.5 / (window.before + window.after)),
+      p.fitHi > 0 ? p.fitHi : freqs[to],
+    ];
+    fit = fitFilm({ reference, sample, pulseTime, delay: delayPs, window, quietUntil: pulseTime - window.before, range, n, refType });
+    if (fit.error) return { error: fit.error };
+  }
+  const tauUsedPs = { measured: delayPs, nominal: nominalDelay, fitted: fit?.delay }[delayMode];
 
   const out = { freqs: [], Tre: [], Tim: [], Tmag: [], sig1: [], sig2: [], sigMag: [], unreliable: [] };
   const strength = [];
@@ -212,6 +268,7 @@ export function extractConductivity(p) {
   out.delayCorr = delayCorr;
   out.tauUsedPs = tauUsedPs;
   out.delayMode = delayMode;
+  if (fit) out.fit = fit;
   out.window = window;
   if (refType === 'air' && subThicknessUm > 0) out.impliedN = 1 + (C_UM_PER_PS * delayPs) / subThicknessUm;
   if (refType === 'substrate' && n > 1) out.impliedDeltaLUm = (C_UM_PER_PS * delayPs) / (n - 1);

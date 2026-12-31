@@ -98,14 +98,14 @@ function readConductivityCard(saved, index, datasets) {
   const text = (value, fallback) => (typeof value === 'string' ? value : Number.isFinite(value) ? String(value) : fallback);
   const datasetId = (position) => (Number.isInteger(position) && datasets[position]?.id) || '';
   const card = newConductivityCard(index);
-  ['nSub', 'subThicknessUm', 'deltaLUm', 'filmThicknessNm', 'winBeforePs', 'winAfterPs', 'bandLo', 'bandHi', 'shadeThresholdDB']
+  ['nSub', 'subThicknessUm', 'deltaLUm', 'filmThicknessNm', 'winBeforePs', 'winAfterPs', 'bandLo', 'bandHi', 'fitLo', 'fitHi', 'shadeThresholdDB']
     .forEach((key) => { card[key] = text(saved[key], card[key]); });
   return {
     ...card,
     name: saved.name || card.name,
     color: isHexColor(saved.color) ? saved.color : card.color,
     refType: saved.refType === 'air' ? 'air' : 'substrate',
-    delayMode: saved.delayMode === 'nominal' ? 'nominal' : 'measured',
+    delayMode: ['nominal', 'fitted'].includes(saved.delayMode) ? saved.delayMode : 'measured',
     outUnit: saved.outUnit === 'bulk' ? 'bulk' : 'sheet',
     showTransmission: !!saved.showTransmission,
     showMagCheck: saved.showMagCheck !== false,

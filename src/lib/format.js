@@ -42,6 +42,14 @@ export function formatSig6(x) {
   return a >= 1e-3 && a < 1e6 ? String(Number(x.toPrecision(6))) : x.toExponential(5);
 }
 
+// A value with its error, both cut to two significant digits of the error: 30.50 ± 0.95.
+export function formatWithError(value, error) {
+  if (!Number.isFinite(value)) return '—';
+  if (!(error > 0) || !Number.isFinite(error)) return formatSig6(value);
+  const decimals = Math.min(8, Math.max(0, 1 - Math.floor(Math.log10(error))));
+  return `${value.toFixed(decimals)} ± ${error.toFixed(decimals)}`;
+}
+
 // Formats a raw amplitude in the selected display unit.
 export const formatAmp = (raw, unit) => formatSig6(typeof raw === 'number' ? raw * ampFactorOf(unit) : raw);
 

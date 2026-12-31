@@ -5,20 +5,22 @@ import { ReferenceArea, ReferenceLine } from 'recharts';
 import { Sparkles } from 'lucide-react';
 import { paddedRange } from '../lib/axis.js';
 import { createCache } from '../lib/cache.js';
-import { C_UM_PER_PS, SUBSTRATE_PRESETS, estimateIndexFromDelay, extractConductivity } from '../lib/conductivity.js';
+import { SUBSTRATE_PRESETS, estimateIndexFromDelay, extractConductivity } from '../lib/conductivity.js';
 import { cardColor } from '../lib/defaults.js';
+import { drudeConductance } from '../lib/drude.js';
 import { exportCsvGrid, saveCsv } from '../lib/files.js';
-import { fmtTipLabel, formatSig6, makeStepTickFormatter, roundSig } from '../lib/format.js';
+import { fmtTipLabel, formatSig6, formatWithError, makeStepTickFormatter, roundSig } from '../lib/format.js';
 import { WATER_VAPOR_LINES } from '../lib/spectrum.js';
 import { buildLinGrid } from '../lib/traces.js';
 import { findTrueSpans } from '../lib/transfer.js';
-import { toNumber } from '../lib/units.js';
+import { C_UM_PER_PS, toNumber } from '../lib/units.js';
 import { AddButton, CardHeader, CheckRow, ComparePicker, FIELD, HEADING, LabelledInput, LabelledSelect, PANEL, Problem, SmallButton, fileNameOf } from '../components/controls.jsx';
 import { PlotCanvas, PlotToolbar, RangeFields, shadedSpans, usePlot, zeroLine } from '../components/plot.jsx';
 
 const COMPARE_ID = 'cond__compare';
 const SIGMA2_COLOR = '#64748b';
 const MAGNITUDE_COLOR = '#b45309';
+const FIT_COLOR = '#0f172a';
 const UNITS = {
   sheet: { label: 'mS', title: 'Sheet conductance' },
   bulk: { label: 'S/cm', title: 'Conductivity' },
@@ -54,13 +56,14 @@ function computeCard(card, datasets, { zeroPadFactor, timeUnit }, signConvention
     nSub: toNumber(card.nSub),
     subThicknessUm: toNumber(card.subThicknessUm),
     deltaLUm: toNumber(card.deltaLUm) || 0,
-    delayMode: card.delayMode,
+    delayMode: card.delayMode, fitLo: toNumber(card.fitLo), fitHi: toNumber(card.fitHi),
     winBeforePs: toNumber(card.winBeforePs), winAfterPs: toNumber(card.winAfterPs),
     bandLo: toNumber(card.bandLo), bandHi: toNumber(card.bandHi),
     shadeThresholdDB: toNumber(card.shadeThresholdDB),
   });
   if (res.error) return { error: res.error };
-  if (signConvention === 'numpy') {
+  const sign = signConvention === 'numpy' ? -1 : 1; // of σ2
+  if (sign < 0) {
     const flip = (values) => values.map((v) => -v);
     Object.assign(res, { sig2: flip(res.sig2), Tim: flip(res.Tim), Tphase: flip(res.Tphase) });
     if (res.bandStats.sig2) res.bandStats.sig2 = { ...res.bandStats.sig2, mean: -res.bandStats.sig2.mean };
@@ -78,6 +81,10 @@ function computeCard(card, datasets, { zeroPadFactor, timeUnit }, signConvention
     autoY: paddedRange([res.sig1, res.sig2].map((values) => reliable.map((i) => values[i] * factor))),
     autoTY: paddedRange([reliable.map((i) => res.Tmag[i])]),
     points: thin(res, (i) => ({ x: res.freqs[i], s1: res.sig1[i] * factor, s2: res.sig2[i] * factor, sm: res.sigMag[i] * factor })),
+    fitPoints: res.fit ? buildLinGrid(res.fit.from, res.fit.to, 200).map((f) => {
+      const { re, im } = drudeConductance(res.fit.G0, res.fit.tau, f);
+      return { x: f, s1: re * factor, s2: sign * im * factor };
+    }) : [],
     transmissionPoints: thin(res, (i) => ({ x: res.freqs[i], y: res.Tmag[i] })),
     unreliableSpans: findTrueSpans(res.freqs, res.unreliable),
     echoPs: res.echo ? res.echo.spacingPs : (n >= 1 && thickness > 0 ? (2 * n * thickness) / C_UM_PER_PS : null),
@@ -95,14 +102,19 @@ const computeCards = (cards, datasets, processing, signConvention) => cards.map(
 function csvRows(r, signConvention) {
   const bulk = scaleTo('bulk', r.filmThicknessNm);
   const convention = signConvention === 'numpy' ? 'numpy e^{+iwt}' : 'physics e^{-iwt}';
+  const sign = signConvention === 'numpy' ? -1 : 1;
+  const { fit } = r;
+  const model = fit ? r.freqs.map((f) => drudeConductance(fit.G0, fit.tau, f)) : [];
+  const plusMinus = (value, error, k = 1) => `${roundSig(value * k)} +- ${roundSig(error * k, 2)}`;
   return [
     [`# delay correction: ${r.delayMode}; measured delay ${roundSig(r.delayPs)} ps; delay used ${roundSig(r.tauUsedPs)} ps; window -${roundSig(r.window.before)}/+${roundSig(r.window.after)} ps (Tukey 0.3); n = ${r.nSub}`],
+    ...(fit ? [[`# Drude fit ${roundSig(fit.from, 4)}-${roundSig(fit.to, 4)} THz: G0 = ${plusMinus(fit.G0, fit.errors.G0)} S; tau ${fit.tauLimit ? `< ${roundSig(fit.tauLimit * 1000, 3)} fs (95%)` : `= ${plusMinus(fit.tau, fit.errors.tau, 1000)} fs`}; delay = ${fit.tauLimit ? roundSig(fit.delay) : plusMinus(fit.delay, fit.errors.delay)} ps; errors cover noise only`]] : []),
     [
       'Frequency (THz)', 'Re T', 'Im T', '|T|', 'Phase T (rad)', 'sigma1 sheet (S)', `sigma2 sheet (S) [${convention}]`, 'G magnitude-only (S)',
-      ...(bulk ? ['sigma1 (S/cm)', 'sigma2 (S/cm)'] : []), 'Reliable (1=yes)',
+      ...(bulk ? ['sigma1 (S/cm)', 'sigma2 (S/cm)'] : []), ...(fit ? ['Drude sigma1 sheet (S)', 'Drude sigma2 sheet (S)'] : []), 'Reliable (1=yes)',
     ],
     ...r.freqs.map((f, i) => [
-      ...[f, r.Tre[i], r.Tim[i], r.Tmag[i], r.Tphase[i], r.sig1[i], r.sig2[i], r.sigMag[i], ...(bulk ? [r.sig1[i] * bulk, r.sig2[i] * bulk] : [])].map((v) => roundSig(v)),
+      ...[f, r.Tre[i], r.Tim[i], r.Tmag[i], r.Tphase[i], r.sig1[i], r.sig2[i], r.sigMag[i], ...(bulk ? [r.sig1[i] * bulk, r.sig2[i] * bulk] : []), ...(fit ? [model[i].re, sign * model[i].im] : [])].map((v) => roundSig(v)),
       r.unreliable[i] ? 0 : 1,
     ]),
   ];
@@ -162,8 +174,8 @@ function DelaySummary({ card, update }) {
     <div className="text-xs text-slate-700 bg-slate-50 border border-slate-300 rounded px-3 py-2 mb-3 space-y-1">
       <p>
         Measured delay Δt = <Mono>{delayPs.toFixed(3)} ps</Mono> (correlation {card.delayCorr.toFixed(3)})
-        {card.impliedN != null && <> → n = 1 + cΔt/L = <Mono>{card.impliedN.toFixed(3)}</Mono> for L = {card.subThicknessUm} µm</>}
-        {card.impliedDeltaLUm != null && <> → implied thickness mismatch ΔL = <Mono>{card.impliedDeltaLUm.toFixed(2)} µm</Mono></>}
+        {!card.fit && card.impliedN != null && <> → n = 1 + cΔt/L = <Mono>{card.impliedN.toFixed(3)}</Mono> for L = {card.subThicknessUm} µm</>}
+        {!card.fit && card.impliedDeltaLUm != null && <> → implied thickness mismatch ΔL = <Mono>{card.impliedDeltaLUm.toFixed(2)} µm</Mono></>}
         {card.delayMode === 'nominal' && (
           <> · delay used: <Mono>{tauUsedPs.toFixed(3)} ps</Mono>
             {Math.abs(tauUsedPs - delayPs) > 0.01 && <span className="text-amber-700"> (differs from measured by {(1000 * (tauUsedPs - delayPs)).toFixed(0)} fs)</span>}
@@ -182,6 +194,38 @@ function DelaySummary({ card, update }) {
       {card.echoPs != null && window.after >= card.echoPs - 0.5 && (
         <p className="text-amber-700">The window after the peak ({window.after.toFixed(1)} ps) reaches the substrate echo (≈ {card.echoPs.toFixed(1)} ps) — shorten it to avoid etalon oscillations.</p>
       )}
+    </div>
+  );
+}
+
+// Result of the Drude fit: values with their errors, how well the model fits, and what to watch out for.
+function FitSummary({ card }) {
+  const { fit, factor, outUnit } = card;
+  const { errors, tauLimit, delayRange } = fit;
+  const isAir = card.refType === 'air';
+  const toMicrons = C_UM_PER_PS / (toNumber(card.nSub) - 1); // delay (ps) → substrate thickness (µm)
+  const thickness = isAir ? 'L' : 'ΔL';
+  const between = delayRange?.map((d) => d * toMicrons).sort((a, b) => a - b).map((v) => v.toFixed(2));
+  const percent = (v) => `${(100 * v).toPrecision(2)}%`;
+  const poor = fit.misfit > 0.03 && !(fit.misfit < 2 * fit.noise); // repeated scans rarely agree to better than 1%
+  return (
+    <div className="text-xs text-slate-700 bg-slate-50 border border-slate-300 rounded px-3 py-2 mb-3 space-y-1">
+      <p>
+        Drude fit, {fit.from.toFixed(2)}–{fit.to.toFixed(2)} THz: {outUnit === 'bulk' ? 'σ₀' : 'G₀'} = <Mono>{formatWithError(fit.G0 * factor, errors.G0 * factor)} {UNITS[outUnit].label}</Mono>
+        {tauLimit
+          ? <> · τ below <Mono>{(tauLimit * 1000).toPrecision(2)} fs</Mono> (95%) · {thickness} between <Mono>{between[0]}</Mono> and <Mono>{between[1]} µm</Mono></>
+          : <> · τ = <Mono>{formatWithError(fit.tau * 1000, errors.tau * 1000)} fs</Mono> · {thickness} = <Mono>{formatWithError(fit.delay * toMicrons, errors.delay * toMicrons)} µm</Mono></>}
+      </p>
+      {tauLimit && !poor && <p className="text-slate-500">τ is too short to tell from zero at this noise level. A short τ looks just like a slightly different substrate thickness.</p>}
+      <p className={poor ? 'text-amber-700' : 'text-slate-500'}>
+        The curve misses the data by {percent(fit.misfit)} of |T| on average{Number.isFinite(fit.noise) && <>; noise alone gives {percent(fit.noise)}</>}.
+        {poor && ' So these values can’t be trusted. Look for an echo inside the window, or a film that isn’t a simple Drude metal (σ₁ rising with frequency, for example).'}
+      </p>
+      <p className="text-slate-500">
+        {isAir
+          ? 'With an air reference, absorption in the substrate counts as part of the film. For τ, a bare substrate is the better reference.'
+          : 'The ± covers noise only. A drift in amplitude between the two scans shifts G₀; more high-frequency loss in one of the two substrates shifts τ.'}
+      </p>
     </div>
   );
 }
@@ -207,9 +251,11 @@ function BandTable({ card }) {
         </tbody>
       </table>
       <p className="text-xs text-slate-500 mt-1">
-        {card.delayMode === 'measured'
-          ? 'Quality checks for metallic films: a flat σ₁, and a measured delay that makes sense for your substrate. σ₂ is no check here: this mode removes the film’s own phase shift along with the delay, so σ₂ comes out near zero for any film.'
-          : 'Quality checks for metallic films: a flat σ₁ that agrees with the magnitude-only value. A σ₂ that grows linearly with frequency means a leftover delay error.'}
+        {{
+          measured: 'Quality checks for metallic films: a flat σ₁, and a measured delay that makes sense for your substrate. σ₂ is no check here: this mode removes the film’s own phase shift along with the delay, so σ₂ comes out near zero for any film.',
+          nominal: 'Quality checks for metallic films: a flat σ₁ that agrees with the magnitude-only value. A σ₂ that grows linearly with frequency means a leftover delay error.',
+          fitted: 'Quality checks: the fitted curves follow σ₁ and σ₂ over the whole range, and the thickness is believable for your substrates.',
+        }[card.delayMode]}
       </p>
     </div>
   );
@@ -229,7 +275,10 @@ function ConductivityPlot({ card, app, view, signConvention }) {
   const plot = usePlot(card.id, view, setView, { autoX: card.autoX, autoY: card.autoY });
   const { band } = card.bandStats;
   const fileName = fileNameOf(card.name, 'conductivity');
-  const legend = [{ name: `${card.name} σ₁`, color: card.lineColor }, { name: `${card.name} σ₂`, color: SIGMA2_COLOR }];
+  const legend = [
+    { name: `${card.name} σ₁`, color: card.lineColor }, { name: `${card.name} σ₂`, color: SIGMA2_COLOR },
+    ...(card.fit ? [{ name: 'Drude fit', color: FIT_COLOR }] : []),
+  ];
   const curve = (id, y, name, color, width, dash) => ({ id, y, name, color, width, dash, points: card.points });
   return (
     <>
@@ -247,6 +296,7 @@ function ConductivityPlot({ card, app, view, signConvention }) {
           ...(card.showMagCheck ? [curve('magnitude', 'sm', '|G| magnitude-only', MAGNITUDE_COLOR, 1.4, '1.5 2.5')] : []),
           curve('sigma1', 's1', 'σ₁', card.lineColor, 1.6),
           curve('sigma2', 's2', 'σ₂', SIGMA2_COLOR, 1.4, '5 3'),
+          ...(card.fit ? [['s1', 'σ₁'], ['s2', 'σ₂']].map(([y, name]) => ({ id: `fit-${y}`, y, name: `Drude fit ${name}`, color: FIT_COLOR, width: 1, points: card.fitPoints })) : []),
         ]}
         behind={[
           ...shadedSpans(card.unreliableSpans),
@@ -261,6 +311,7 @@ function ConductivityPlot({ card, app, view, signConvention }) {
         <Key style={{ borderColor: card.lineColor }}>σ₁ (real)</Key>
         <Key className="w-4 border-t-2 border-dashed" style={{ borderColor: SIGMA2_COLOR }}>σ₂ (imaginary)</Key>
         {card.showMagCheck && <Key className="w-4 border-t-2 border-dotted" style={{ borderColor: MAGNITUDE_COLOR }}>magnitude-only (cross-check)</Key>}
+        {card.fit && <Key className="w-4 border-t" style={{ borderColor: FIT_COLOR }}>Drude fit</Key>}
         <Key className="w-4 h-2.5" style={{ background: 'rgba(148,163,184,0.35)' }}>reference too weak (unreliable)</Key>
         <Key className="w-0 h-3 border-l border-dotted" style={{ borderColor: '#4682b4' }}>water-vapor lines</Key>
       </div>
@@ -318,8 +369,10 @@ const ConductivityCard = memo(function ConductivityCard({ card, app, view, trans
         <LabelledSelect
           label="Delay correction" title="How the substrate delay Δt in e^{iωΔt} is obtained" className={FIELD}
           value={card.delayMode} onChange={(delayMode) => update({ delayMode })}
-          options={[['measured', 'Measured (cross-correlation)'], ['nominal', isAir ? 'Nominal: (n−1)L/c' : 'Nominal: (n−1)ΔL/c']]}
+          options={[['measured', 'Measured (cross-correlation)'], ['nominal', isAir ? 'Nominal: (n−1)L/c' : 'Nominal: (n−1)ΔL/c'], ['fitted', 'Fitted with a Drude model']]}
         />
+        {card.delayMode === 'fitted' && field('Fit from (THz)', 'fitLo', 'auto', 'Lowest frequency of the Drude fit. Blank: as far as the reference is strong enough')}
+        {card.delayMode === 'fitted' && field('Fit to (THz)', 'fitHi', 'auto', 'Highest frequency of the Drude fit. Blank: as far as the reference is strong enough')}
         {field('Window before peak (ps)', 'winBeforePs', '3.5', 'Tukey window (α = 0.3) around each pulse; same length for sample and reference')}
         {field('Window after peak (ps)', 'winAfterPs', '8', 'Must end before the substrate echo')}
         {field('Shade below (dB)', 'shadeThresholdDB', '20', 'Frequencies where the reference is this far below its peak are shaded and excluded from auto-range and averages')}
@@ -329,14 +382,17 @@ const ConductivityCard = memo(function ConductivityCard({ card, app, view, trans
         {field('Band to (THz)', 'bandHi', '1.0', 'Band for the averages below (water-vapor lines masked)')}
       </div>
       <p className="text-xs text-slate-500 mb-3">
-        {card.delayMode === 'measured'
-          ? 'Measured delay: robust to errors in n and L. Assumes the film adds no delay of its own — right for metallic films (G nearly real); for films with large σ₂ (e.g. Drude semiconductors) use Nominal with accurate n and L.'
-          : 'Nominal delay: exact only if n and L (or ΔL) are accurate — a 1% thickness error gives a spurious Im G that grows linearly with frequency.'}
+        {{
+          measured: 'Measured delay: robust to errors in n and L. Assumes the film adds no delay of its own — right for metallic films (G nearly real). For films with large σ₂ (e.g. Drude semiconductors) use Fitted, or Nominal with accurate n and L.',
+          nominal: 'Nominal delay: exact only if n and L (or ΔL) are accurate — a 1% thickness error gives a spurious Im G that grows linearly with frequency.',
+          fitted: 'Fitted delay: finds G₀, the scattering time τ and the substrate delay together, so the thickness doesn’t have to be known. For films that behave like a Drude metal, G = G₀ / (1 − iωτ).',
+        }[card.delayMode]}
       </p>
 
       {card.error ? <Problem>{card.error}</Problem> : (
         <>
           <DelaySummary card={card} update={update} />
+          {card.fit && <FitSummary card={card} />}
           <ConductivityPlot card={card} app={app} view={view} signConvention={signConvention} />
           <BandTable card={card} />
           <CheckRow checked={card.showMagCheck} onChange={(showMagCheck) => update({ showMagCheck })} className="flex items-center gap-1.5 text-xs text-slate-900 mt-3">

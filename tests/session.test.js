@@ -17,7 +17,7 @@ function example() {
     power: { ...defaultPower(), xUnit: 'fluence', showFit: false, repRate: '1', spotDiameter: '150' },
     convolutionCards: [ratio, chained],
     mathCards: [newMathCard(0, { operation: 'flip', sourceAId: datasets[1].id, showInputs: false })],
-    conductivityCards: [newConductivityCard(0, { sampleId: datasets[1].id, refId: datasets[0].id, nSub: '3.13', delayMode: 'nominal', outUnit: 'bulk', filmThicknessNm: '20' })],
+    conductivityCards: [newConductivityCard(0, { sampleId: datasets[1].id, refId: datasets[0].id, nSub: '3.13', delayMode: 'fitted', fitHi: '2.2', outUnit: 'bulk', filmThicknessNm: '20' })],
     signConvention: 'numpy',
   };
 }

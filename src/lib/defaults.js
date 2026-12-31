@@ -30,7 +30,8 @@ export const newConductivityCard = (index, fields) => ({
   id: makeId('cond'), name: `Film ${index + 1}`,
   sampleId: '', refId: '', refType: 'substrate',
   nSub: '3.418', subThicknessUm: '500', deltaLUm: '0', filmThicknessNm: '',
-  delayMode: 'measured', winBeforePs: '3.5', winAfterPs: '8', bandLo: '0.3', bandHi: '1.0', shadeThresholdDB: '20',
+  delayMode: 'measured', fitLo: '', fitHi: '', // fit range in THz, blank = automatic
+  winBeforePs: '3.5', winAfterPs: '8', bandLo: '0.3', bandHi: '1.0', shadeThresholdDB: '20',
   outUnit: 'sheet', showTransmission: false, showMagCheck: true,
   idxSubId: '', idxAirId: '',
   color: paletteColor(index), ...fields,

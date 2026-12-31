@@ -1,4 +1,7 @@
-// Unit tables and conversions.
+// Unit tables, conversions, and physical constants.
+
+export const Z0_OHM = 376.730313668; // impedance of free space
+export const C_UM_PER_PS = 299.792458; // speed of light in µm/ps
 
 export const UNIT_TO_PS = { fs: 0.001, ps: 1, ns: 1000, s: 1e12 };
 

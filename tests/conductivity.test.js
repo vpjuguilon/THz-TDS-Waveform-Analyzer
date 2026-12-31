@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { C_UM_PER_PS, Z0_OHM, estimateIndexFromDelay, extractConductivity, tukeyWeight } from '../src/lib/conductivity.js';
+import { estimateIndexFromDelay, extractConductivity, tukeyWeight } from '../src/lib/conductivity.js';
+import { C_UM_PER_PS, Z0_OHM } from '../src/lib/units.js';
 import { addNoise, closeTo, drude, nearestIndex, substrateTransmission, timeGrid, transmittedTrace } from './signals.js';
 
 const n = 3.13; // MgO

@@ -1,6 +1,6 @@
 // Signals with known answers, used by the tests in this folder.
 
-import { C_UM_PER_PS, Z0_OHM } from '../src/lib/conductivity.js';
+import { C_UM_PER_PS, Z0_OHM } from '../src/lib/units.js';
 
 // Single-cycle THz pulse and its exact Fourier transform magnitude. Spectral peak at 1/(2π·TAU).
 export const TAU = 0.16; // ps
@@ -17,7 +17,7 @@ export const makeTrace = (time, fn) => ({ time, amplitude: time.map(fn) });
 
 // Repeatable Gaussian noise, so a failing test fails the same way every time.
 export function gaussian(seed) {
-  let s = seed >>> 0;
+  let s = Math.imul(seed + 1, 0x9E3779B1) >>> 0; // spread out, so that neighbouring seeds give unrelated noise
   const uniform = () => {
     s = (s + 0x6D2B79F5) >>> 0;
     let t = s;
