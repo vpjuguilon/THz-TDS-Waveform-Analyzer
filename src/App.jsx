@@ -366,6 +366,32 @@ function fmtTipLabel(l, unit, digits = 3) {
   return Number.isFinite(n) ? `${n.toFixed(digits)} ${unit}` : l;
 }
 
+// Tooltip for plots that overlay several datasets. The default recharts tooltip looks values up by
+// position in the combined data of all lines, so with more than one dataset it often shows the last
+// dataset's value under every name. This one reads each dataset's own point nearest the cursor, and
+// leaves out datasets that have no data there.
+function OverlayTooltip({ active, label, series, valueKey, formatValue, formatLabel }) {
+  const x = Number(label);
+  if (!active || !Number.isFinite(x)) return null;
+  const rows = [];
+  series.forEach(({ id, name, color, points }) => {
+    if (!points.length) return;
+    let nearest = points[0];
+    points.forEach((p) => { if (Math.abs(p.x - x) < Math.abs(nearest.x - x)) nearest = p; });
+    const step = Math.abs(points[points.length - 1].x - points[0].x) / Math.max(1, points.length - 1);
+    if (Math.abs(nearest.x - x) <= step) rows.push({ id, name, color, value: nearest[valueKey] });
+  });
+  if (!rows.length) return null;
+  return (
+    <div style={{ background: 'rgba(255, 255, 255, 0.80)', border: '1px solid rgba(148, 163, 184, 0.85)', fontSize: 12, backdropFilter: 'blur(1.5px)', padding: 10, whiteSpace: 'nowrap' }}>
+      <p style={{ margin: 0, color: '#1e293b' }}>{formatLabel(x)}</p>
+      {rows.map((r) => (
+        <p key={r.id} style={{ margin: 0, padding: '4px 0', color: r.color }}>{r.name} : {formatValue(r.value)}</p>
+      ))}
+    </div>
+  );
+}
+
 function validDomain(d) {
   if (!Array.isArray(d) || d.length !== 2) return null;
   if (!Number.isFinite(d[0]) || !Number.isFinite(d[1])) return null;
@@ -2937,7 +2963,14 @@ export default function THzAnalyzer() {
                   <YAxis domain={validDomain(timeYDomain) || timeYFullDomain} ticks={timeYTicks} allowDataOverflow stroke="#334155" tick={{ fontSize: 11 }} width={72}
                     tickFormatter={makeAmpTickFormatter(ampUnit, timeYTicks)}
                     label={{ value: `E-field (${ampLabel})`, angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
-                  <Tooltip cursor={false} contentStyle={{ background: 'rgba(255, 255, 255, 0.80)', border: '1px solid rgba(148, 163, 184, 0.85)', fontSize: 12, backdropFilter: 'blur(1.5px)' }} labelStyle={{ color: '#1e293b' }} formatter={(v) => formatAmp(v, ampUnit)} labelFormatter={(l) => fmtTipLabel(l, timeUnit)} />
+                  <Tooltip cursor={false} content={(
+                    <OverlayTooltip
+                      series={visible.map((d) => ({ id: d.id, name: d.name, color: d.color, points: d.timeChartData }))}
+                      valueKey="y"
+                      formatValue={(v) => formatAmp(v, ampUnit)}
+                      formatLabel={(l) => fmtTipLabel(l, timeUnit)}
+                    />
+                  )} />
                   <Legend verticalAlign="bottom" align="center" wrapperStyle={{ fontSize: 11, paddingTop: 20 }} />
                   <Customized component={ChartBorder} />
                   {visible.map((d) => (
@@ -3107,7 +3140,14 @@ export default function THzAnalyzer() {
                   <YAxis domain={validDomain(freqYDomain) || freqYFullDomain} ticks={freqYTicks} allowDataOverflow stroke="#334155" tick={{ fontSize: 11 }} width={56}
                     tickFormatter={(v) => v.toFixed(2)}
                     label={{ value: displayMode === 'normalized' ? 'dB (rel. peak)' : 'dB (a.u.)', angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
-                  <Tooltip cursor={false} contentStyle={{ background: 'rgba(255, 255, 255, 0.80)', border: '1px solid rgba(148, 163, 184, 0.85)', fontSize: 12, backdropFilter: 'blur(1.5px)' }} labelStyle={{ color: '#1e293b' }} formatter={(v) => fmtTip(v, 'db')} labelFormatter={(l) => fmtTipLabel(l, 'THz')} />
+                  <Tooltip cursor={false} content={(
+                    <OverlayTooltip
+                      series={visible.map((d) => ({ id: d.id, name: d.name, color: d.color, points: d.freqChartData }))}
+                      valueKey="y"
+                      formatValue={(v) => fmtTip(v, 'db')}
+                      formatLabel={(l) => fmtTipLabel(l, 'THz')}
+                    />
+                  )} />
                   <Legend verticalAlign="bottom" align="center" wrapperStyle={{ fontSize: 11, paddingTop: 20 }} />
                   <Customized component={ChartBorder} />
                   {visible.map((d) => (
