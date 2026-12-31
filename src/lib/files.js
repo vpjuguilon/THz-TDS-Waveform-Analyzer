@@ -38,6 +38,11 @@ export async function saveFile(blob, suggestedName, description, mimeType, exten
   return true;
 }
 
+export function saveCsv(rows, filename) {
+  return saveFile(new Blob([Papa.unparse(rows)], { type: 'text/csv;charset=utf-8' }), filename, 'CSV file', 'text/csv', ['.csv']);
+}
+
+// Several curves on one x grid, interpolated where they have data and blank where they don't.
 export function exportCsvGrid(header, xGrid, seriesList, filename) {
   const columns = seriesList.map((s) => interpolateSeries(s.xs, s.ys, xGrid));
   const rows = [header];
@@ -46,6 +51,5 @@ export function exportCsvGrid(header, xGrid, seriesList, filename) {
     columns.forEach((col) => row.push(typeof col[i] === 'number' ? roundSig(col[i]) : ''));
     rows.push(row);
   }
-  const csv = Papa.unparse(rows);
-  saveFile(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename, 'CSV file', 'text/csv', ['.csv']);
+  saveCsv(rows, filename);
 }

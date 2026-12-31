@@ -1,5 +1,8 @@
 // Axis ranges, tick positions, and thinning of plotted points.
 
+// Returns `d` only if it is a usable [min, max] pair. A click with no cursor position could otherwise set a
+// range to NaN, which blanks the axis and its fields. A range with min > max does pass: it is what the
+// fields hold halfway through typing a new range.
 export function validDomain(d) {
   if (!Array.isArray(d) || d.length !== 2) return null;
   if (!Number.isFinite(d[0]) || !Number.isFinite(d[1])) return null;
@@ -32,8 +35,8 @@ export function niceTicks(min, max, count = 7) {
   return ticks.length >= 2 ? ticks : [min, max];
 }
 
-// Robust dB y-domain (ignores the bottom ~3% of values), same fix used for Tab 1's FFT axis
-// to avoid the numerical floor-clamp artifact skewing the auto-range.
+// Automatic range for a dB axis. A few bins can dip to a floor near zero magnitude that says nothing about
+// the data, so the lowest 3% of values don't count.
 export function computeDbYDomain(magsDB) {
   if (!magsDB || !magsDB.length) return [-40, 0];
   const vals = magsDB.slice().sort((a, b) => a - b);

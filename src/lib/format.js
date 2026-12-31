@@ -13,12 +13,6 @@ export function indexToLetters(i) {
   return s;
 }
 
-// Returns `d` only if it is a usable [min, max] pair. Guards against a domain that got
-// set to NaN (e.g. from a click where the chart reported no cursor position), which would
-// otherwise blank out the axis ticks and the range input fields until a manual reset.
-// Note: an inverted range (min > max) is deliberately allowed through — that is a valid
-// intermediate state while someone is typing into the min/max fields, and rejecting it
-// here would snap their partially-entered value back.
 // Formats tooltip values so they match their axis rather than dumping raw float precision
 // (e.g. -0.00399021127298511). `mode` mirrors the corresponding axis tickFormatter.
 export function fmtTip(v, mode) {
