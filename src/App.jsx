@@ -1200,7 +1200,9 @@ export default function THzAnalyzer() {
   const [bandwidthMode, setBandwidthMode] = useState('peak');
   const [marginDB, setMarginDB] = useState(10);
 
-  const [displayMode, setDisplayMode] = useState('absolute');
+  const [displayMode, setDisplayMode] = useState('absolute'); // 'absolute' | 'normalized' (to each dataset's own peak)
+  const [freqScale, setFreqScale] = useState('db'); // FFT y-axis: 'db' (log) | 'linear' (magnitude)
+  const freqLinear = freqScale === 'linear';
   const [showWaterVapor, setShowWaterVapor] = useState(false);
   const [sortKey, setSortKey] = useState(null); // 'peakToPeak' | 'peakFreq' | 'bwWidth' | 'noiseFloorDB' | 'snrDB'
   const [sortDir, setSortDir] = useState('desc'); // 'asc' | 'desc'
@@ -2169,6 +2171,11 @@ export default function THzAnalyzer() {
   };
   const updateDataset = (id, patch) => setDatasets((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch } : d)));
 
+  // Both menus change the values on the FFT y-axis, so a y-range chosen for the previous setting
+  // would leave the curves out of view. The x-range (frequency zoom) is kept.
+  const changeFreqScale = (next) => { setFreqScale(next); setFreqYDomain(null); };
+  const changeDisplayMode = (next) => { setDisplayMode(next); setFreqYDomain(null); };
+
   const handleModeChange = (mode) => {
     setBandwidthMode(mode);
     setMarginDB(mode === 'peak' ? 10 : 6);
@@ -2202,10 +2209,10 @@ export default function THzAnalyzer() {
     const xGrid = buildLinGrid(fLo, fHi, 2000);
     const seriesList = datasets.map((d) => {
       const { freqs, mags } = computeFFT(d.time, d.amplitude, processingOpts);
-      return { xs: freqs, ys: toDB(mags) };
+      return { xs: freqs, ys: freqLinear ? mags : toDB(mags) };
     });
-    const header = ['Frequency (THz)', ...datasets.map((d) => `${d.name} (dB)`)];
-    exportCsvGrid(header, xGrid, seriesList, 'thz_fft_data.csv');
+    const header = ['Frequency (THz)', ...datasets.map((d) => `${d.name} (${freqLinear ? 'magnitude, a.u.' : 'dB'})`)];
+    exportCsvGrid(header, xGrid, seriesList, freqLinear ? 'thz_fft_data_linear.csv' : 'thz_fft_data.csv');
   };
 
   const saveSession = () => {
@@ -2218,7 +2225,7 @@ export default function THzAnalyzer() {
         name: d.name, color: d.color, visible: d.visible, width: d.width, time: d.time, amplitude: d.amplitude,
       })),
       settings: {
-        windowType, zeroPadFactor, timeUnit, ampUnit, noiseRegion, noiseFraction, bandwidthMode, marginDB, displayMode, showWaterVapor,
+        windowType, zeroPadFactor, timeUnit, ampUnit, noiseRegion, noiseFraction, bandwidthMode, marginDB, displayMode, freqScale, showWaterVapor,
         timeDomain, timeYDomain, freqDomain, freqYDomain,
       },
       snapshots,
@@ -2301,6 +2308,7 @@ export default function THzAnalyzer() {
         if (s.bandwidthMode) setBandwidthMode(s.bandwidthMode);
         if (typeof s.marginDB === 'number') setMarginDB(s.marginDB);
         if (s.displayMode) setDisplayMode(s.displayMode);
+        setFreqScale(s.freqScale === 'linear' ? 'linear' : 'db'); // older sessions lack the field: their y-range is in dB
         if (typeof s.showWaterVapor === 'boolean') setShowWaterVapor(s.showWaterVapor);
         setTimeDomain(Array.isArray(s.timeDomain) ? s.timeDomain : null);
         setTimeYDomain(Array.isArray(s.timeYDomain) ? s.timeYDomain : null);
@@ -2444,10 +2452,17 @@ export default function THzAnalyzer() {
       let cutoff = freqs.findIndex((f) => f > freqPlotMax);
       if (cutoff === -1) cutoff = freqs.length;
       const strideFreq = Math.max(1, Math.floor(cutoff / 1500));
+      // Each point carries both scales (y: dB, lin: linear magnitude), so switching between
+      // log and linear only redraws the plot and never recomputes an FFT.
+      const normalized = displayMode === 'normalized';
+      const peakMag = mags[peakIndex] || 1;
       const freqChartData = [];
       for (let i = 0; i < cutoff; i += strideFreq) {
-        const val = displayMode === 'normalized' ? magsDB[i] - peakDB : magsDB[i];
-        freqChartData.push({ x: freqs[i], y: val });
+        freqChartData.push({
+          x: freqs[i],
+          y: normalized ? magsDB[i] - peakDB : magsDB[i],
+          lin: normalized ? mags[i] / peakMag : mags[i],
+        });
       }
 
       const result = { peakFreq, peakDB, noiseFloorDB, snrDB, bw, peakToPeak, timeChartData, freqChartData };
@@ -2571,6 +2586,12 @@ export default function THzAnalyzer() {
   }, [visible]);
 
   const freqYFullDomain = useMemo(() => {
+    if (freqLinear) {
+      // Linear magnitudes are never negative, so the axis starts at zero.
+      let top = 0;
+      visible.forEach((d) => d.freqChartData.forEach((p) => { if (p.lin > top) top = p.lin; }));
+      return [0, top > 0 ? top * 1.08 : 1];
+    }
     const vals = [];
     visible.forEach((d) => d.freqChartData.forEach((p) => vals.push(p.y)));
     if (!vals.length) return [-40, 0];
@@ -2581,7 +2602,7 @@ export default function THzAnalyzer() {
     const hi = vals[vals.length - 1];
     const pad = (hi - lo) * 0.1 || 1;
     return [lo - pad, hi + pad];
-  }, [visible]);
+  }, [visible, freqLinear]);
 
   const timeXTicks = useMemo(() => {
     const [lo, hi] = validDomain(timeDomain) || timeFullDomain;
@@ -2599,6 +2620,14 @@ export default function THzAnalyzer() {
     const [lo, hi] = validDomain(freqYDomain) || freqYFullDomain;
     return niceTicks(lo, hi);
   }, [freqYDomain, freqYFullDomain]);
+
+  const freqLevelLabel = displayMode === 'normalized' ? 'rel. peak' : 'a.u.';
+  const freqYUnit = freqLinear ? freqLevelLabel : 'dB'; // shown on the Y min / Y max fields
+  let freqTickFormatter = (v) => v.toFixed(2);
+  if (freqLinear) {
+    // Absolute: same scientific format as the time-domain axis. Normalized (0 to 1): plain decimals.
+    freqTickFormatter = displayMode === 'normalized' ? makeStepTickFormatter(freqYTicks) : makeAmpTickFormatter('none');
+  }
 
   return (
     <div className="min-h-full w-full bg-[#f7f6f3] text-slate-800" style={{ fontFamily: 'Inter, system-ui, sans-serif' }}>
@@ -2833,9 +2862,16 @@ export default function THzAnalyzer() {
             <div className="space-y-2 text-xs">
               <label className="flex items-center justify-between gap-2">
                 <span className="text-slate-900">Scale</span>
-                <select value={displayMode} onChange={(e) => setDisplayMode(e.target.value)} className="bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800">
-                  <option value="absolute">Absolute (dB)</option>
-                  <option value="normalized">Normalized to own peak</option>
+                <select value={freqScale} onChange={(e) => changeFreqScale(e.target.value)} className="bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800">
+                  <option value="db">Log (dB)</option>
+                  <option value="linear">Linear</option>
+                </select>
+              </label>
+              <label className="flex items-center justify-between gap-2">
+                <span className="text-slate-900">Normalization</span>
+                <select value={displayMode} onChange={(e) => changeDisplayMode(e.target.value)} className="bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800">
+                  <option value="absolute">None (absolute)</option>
+                  <option value="normalized">To own peak</option>
                 </select>
               </label>
               <label className="flex items-center gap-2 pt-1">
@@ -3137,21 +3173,21 @@ export default function THzAnalyzer() {
                   <CartesianGrid stroke="#cbd5e1" strokeDasharray="3 3" />
                   <XAxis dataKey="x" type="number" domain={validDomain(freqDomain) || DEFAULT_FREQ_DOMAIN} ticks={freqXTicks} allowDataOverflow stroke="#334155" tick={{ fontSize: 11 }}
                     label={{ value: 'Frequency (THz)', position: 'insideBottom', offset: -5, fill: '#334155', fontSize: 11 }} />
-                  <YAxis domain={validDomain(freqYDomain) || freqYFullDomain} ticks={freqYTicks} allowDataOverflow stroke="#334155" tick={{ fontSize: 11 }} width={56}
-                    tickFormatter={(v) => v.toFixed(2)}
-                    label={{ value: displayMode === 'normalized' ? 'dB (rel. peak)' : 'dB (a.u.)', angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
+                  <YAxis domain={validDomain(freqYDomain) || freqYFullDomain} ticks={freqYTicks} allowDataOverflow stroke="#334155" tick={{ fontSize: 11 }} width={freqLinear ? 72 : 56}
+                    tickFormatter={freqTickFormatter}
+                    label={{ value: `${freqLinear ? 'Magnitude' : 'dB'} (${freqLevelLabel})`, angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
                   <Tooltip cursor={false} content={(
                     <OverlayTooltip
                       series={visible.map((d) => ({ id: d.id, name: d.name, color: d.color, points: d.freqChartData }))}
-                      valueKey="y"
-                      formatValue={(v) => fmtTip(v, 'db')}
+                      valueKey={freqLinear ? 'lin' : 'y'}
+                      formatValue={(v) => (freqLinear ? formatSig6(v) : fmtTip(v, 'db'))}
                       formatLabel={(l) => fmtTipLabel(l, 'THz')}
                     />
                   )} />
                   <Legend verticalAlign="bottom" align="center" wrapperStyle={{ fontSize: 11, paddingTop: 20 }} />
                   <Customized component={ChartBorder} />
                   {visible.map((d) => (
-                    <Line key={d.id} data={d.freqChartData} dataKey="y" name={d.name} stroke={d.color} dot={false} isAnimationActive={false} strokeWidth={d.width || 1.4} />
+                    <Line key={d.id} data={d.freqChartData} dataKey={freqLinear ? 'lin' : 'y'} name={d.name} stroke={d.color} dot={false} isAnimationActive={false} strokeWidth={d.width || 1.4} />
                   ))}
                   {freqMode === 'zoom' && freqSel.x1 != null && freqSel.x2 != null && (
                     <ReferenceArea x1={freqSel.x1} x2={freqSel.x2} y1={freqSel.y1} y2={freqSel.y2} strokeOpacity={0.4} stroke="#334155" fill="#334155" fillOpacity={0.15} />
@@ -3180,7 +3216,7 @@ export default function THzAnalyzer() {
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-900 block">Y min (dB)</span>
+                <span className="text-slate-900 block">Y min ({freqYUnit})</span>
                 <NumberRangeField
                   value={roundDisp((validDomain(freqYDomain) || freqYFullDomain)[0])}
                   onCommit={(v) => setFreqYDomain([v, (validDomain(freqYDomain) || freqYFullDomain)[1]])}
@@ -3188,7 +3224,7 @@ export default function THzAnalyzer() {
                 />
               </label>
               <label className="space-y-1">
-                <span className="text-slate-900 block">Y max (dB)</span>
+                <span className="text-slate-900 block">Y max ({freqYUnit})</span>
                 <NumberRangeField
                   value={roundDisp((validDomain(freqYDomain) || freqYFullDomain)[1])}
                   onCommit={(v) => setFreqYDomain([(validDomain(freqYDomain) || freqYFullDomain)[0], v])}
