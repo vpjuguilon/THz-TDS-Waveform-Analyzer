@@ -77,3 +77,18 @@ export function transmittedTrace(time, t0, T) {
 }
 
 export const addNoise = (trace, sigma, seed) => { const g = gaussian(seed); return { time: trace.time, amplitude: trace.amplitude.map((v) => v + sigma * g()) }; };
+
+// ---------- humid air ----------
+// Transmission through air with the main water-vapor lines, as causal Lorentzians. [centre (THz), depth]
+const WATER = [[0.557, 1.2], [0.752, 2], [0.988, 1.5], [1.097, 3], [1.113, 4], [1.163, 3.5], [1.208, 1.5], [1.229, 1.5], [1.411, 2.5],
+  [1.602, 2], [1.661, 3], [1.67, 5], [1.717, 4], [1.763, 1.5], [1.797, 2], [1.868, 1.5]];
+export const humidAir = (humidity, halfWidth = 0.004) => (f) => {
+  let absorption = 0;
+  let shift = 0;
+  for (const [centre, depth] of WATER) {
+    const d = halfWidth ** 2 + (f - centre) ** 2;
+    absorption += (humidity * depth * halfWidth ** 2) / d;
+    shift -= (humidity * depth * halfWidth * (f - centre)) / d;
+  }
+  return phase(shift).map((v) => v * Math.exp(-absorption));
+};

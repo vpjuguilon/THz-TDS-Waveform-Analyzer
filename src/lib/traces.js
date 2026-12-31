@@ -2,11 +2,19 @@
 
 import { roundSig } from './format.js';
 
+// Time step of an evenly spaced scan. The span divided by the number of intervals is exact even when
+// the file's time column is rounded: 0.0333 ps steps saved as 0.03, 0.07, 0.10 ... have a median
+// difference of 0.03, which would shift every frequency by 11%. If the scan has a gap or a wrong time
+// stamp (one difference far larger than the rest), the median is used instead.
 export function estimateDt(time) {
+  const n = time.length;
+  if (n < 2) return 1;
   const diffs = [];
-  for (let i = 1; i < time.length; i++) diffs.push(time[i] - time[i - 1]);
-  diffs.sort((a, b) => a - b);
-  return diffs[Math.floor(diffs.length / 2)] || 1;
+  for (let i = 1; i < n; i++) diffs.push(time[i] - time[i - 1]);
+  const mean = (time[n - 1] - time[0]) / (n - 1);
+  const hasGap = diffs.some((d) => Math.abs(d) > 3 * Math.abs(mean));
+  const median = diffs.sort((a, b) => a - b)[Math.floor(diffs.length / 2)];
+  return (hasGap && median ? median : mean) || 1;
 }
 
 export function interpolateSeries(xs, ys, xGrid) {

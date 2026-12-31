@@ -9,7 +9,7 @@ import { AMP_UNITS, ampFactorOf, scaleNumericString } from './lib/units.js';
 import { indexToLetters, fmtTip, fmtTipLabel, roundSig, formatSig6, formatAmp, makeAmpTickFormatter, makeStepTickFormatter } from './lib/format.js';
 import { validDomain, niceTicks, computeDbYDomain, paddedRange, downsampleXY } from './lib/axis.js';
 import { interpolateSeries, buildLinGrid, ascendingTrace, ARITH_OPS, arithNeedsB, combineWaveforms } from './lib/traces.js';
-import { WATER_VAPOR_LINES, computeFFT, toDB, findPeakIndex, refinePeakFreq, computeBandwidth, computeNoiseFloorDB } from './lib/spectrum.js';
+import { WATER_VAPOR_LINES, analyzeTrace, computeFFT, toDB } from './lib/spectrum.js';
 import { complexMultiply, complexDivide, unwrapPhase, findTrueSpans, resolveConvSource } from './lib/transfer.js';
 import { C_UM_PER_PS, SUBSTRATE_PRESETS, extractConductivity, estimateIndexFromDelay } from './lib/conductivity.js';
 import { fitSaturationCurve } from './lib/saturation.js';
@@ -1166,9 +1166,9 @@ export default function THzAnalyzer() {
     const xGrid = buildLinGrid(fLo, fHi, 2000);
     const seriesList = datasets.map((d) => {
       const { freqs, mags } = computeFFT(d.time, d.amplitude, processingOpts);
-      return { xs: freqs, ys: freqLinear ? mags : toDB(mags) };
+      return { xs: freqs, ys: freqLinear ? mags.map((m) => m * ampFactor) : toDB(mags) };
     });
-    const header = ['Frequency (THz)', ...datasets.map((d) => `${d.name} (${freqLinear ? 'magnitude, a.u.' : 'dB'})`)];
+    const header = ['Frequency (THz)', ...datasets.map((d) => `${d.name} (${freqLinear ? `magnitude, ${magnitudeUnit}` : 'dB'})`)];
     exportCsvGrid(header, xGrid, seriesList, freqLinear ? 'thz_fft_data_linear.csv' : 'thz_fft_data.csv');
   };
 
@@ -1176,7 +1176,7 @@ export default function THzAnalyzer() {
     if (datasets.length === 0) { addError('No datasets loaded to save.'); return; }
     const name = sessionName.trim() || 'thz_session';
     const session = {
-      version: 2,
+      version: 3,
       name,
       datasets: datasets.map((d) => ({
         name: d.name, color: d.color, visible: d.visible, width: d.width, time: d.time, amplitude: d.amplitude,
@@ -1270,7 +1270,10 @@ export default function THzAnalyzer() {
         setTimeDomain(Array.isArray(s.timeDomain) ? s.timeDomain : null);
         setTimeYDomain(Array.isArray(s.timeYDomain) ? s.timeYDomain : null);
         setFreqDomain(Array.isArray(s.freqDomain) ? s.freqDomain : null);
-        setFreqYDomain(Array.isArray(s.freqYDomain) ? s.freqYDomain : null);
+        // Before version 3 the spectrum wasn't multiplied by the time step, so a saved range in absolute
+        // dB would sit some 26 dB away from the curves. Fall back to the automatic range there.
+        const oldAbsoluteRange = !(session.version >= 3) && s.displayMode !== 'normalized';
+        setFreqYDomain(Array.isArray(s.freqYDomain) && !oldAbsoluteRange ? s.freqYDomain : null);
         setTimeSel(emptySel);
         setFreqSel(emptySel);
 
@@ -1379,25 +1382,7 @@ export default function THzAnalyzer() {
         return { ...d, ...cached.result };
       }
 
-      const { freqs, mags } = computeFFT(d.time, d.amplitude, processingOpts);
-      const magsDB = toDB(mags);
-      const peakIndex = findPeakIndex(mags);
-      const peakDB = magsDB[peakIndex];
-      const peakFreq = refinePeakFreq(freqs, magsDB, peakIndex);
-
-      const noiseFloorDB = computeNoiseFloorDB(d.time, d.amplitude, noiseRegion, noiseFraction, processingOpts);
-      const snrDB = peakDB - noiseFloorDB;
-
-      let ampMin = d.amplitude[0];
-      let ampMax = d.amplitude[0];
-      for (let i = 1; i < d.amplitude.length; i++) {
-        if (d.amplitude[i] < ampMin) ampMin = d.amplitude[i];
-        if (d.amplitude[i] > ampMax) ampMax = d.amplitude[i];
-      }
-      const peakToPeak = ampMax - ampMin;
-
-      const thresholdDB = bandwidthMode === 'peak' ? peakDB - marginDB : noiseFloorDB + marginDB;
-      const bw = computeBandwidth(freqs, magsDB, peakIndex, thresholdDB);
+      const { freqs, mags, magsDB, peakIndex, ...metrics } = analyzeTrace(d.time, d.amplitude, processingOpts, { noiseRegion, noiseFraction, bandwidthMode, marginDB });
 
       const strideTime = Math.max(1, Math.floor(d.time.length / 1500));
       const timeChartData = [];
@@ -1417,12 +1402,12 @@ export default function THzAnalyzer() {
       for (let i = 0; i < cutoff; i += strideFreq) {
         freqChartData.push({
           x: freqs[i],
-          y: normalized ? magsDB[i] - peakDB : magsDB[i],
+          y: normalized ? magsDB[i] - metrics.peakDB : magsDB[i],
           lin: normalized ? mags[i] / peakMag : mags[i],
         });
       }
 
-      const result = { peakFreq, peakDB, noiseFloorDB, snrDB, bw, peakToPeak, timeChartData, freqChartData };
+      const result = { ...metrics, timeChartData, freqChartData };
       fftCacheRef.current.set(d.id, { time: d.time, amplitude: d.amplitude, settingsKey, result });
       return { ...d, ...result };
     });
@@ -1578,13 +1563,14 @@ export default function THzAnalyzer() {
     return niceTicks(lo, hi);
   }, [freqYDomain, freqYFullDomain]);
 
-  const freqLevelLabel = displayMode === 'normalized' ? 'rel. peak' : 'a.u.';
-  const freqYUnit = freqLinear ? freqLevelLabel : 'dB'; // shown on the Y min / Y max fields
+  // FFT y-axis text. Absolute linear magnitudes follow the amplitude unit, like the time-domain axis.
+  const freqNormalized = displayMode === 'normalized';
+  const freqFactor = freqLinear && !freqNormalized ? ampFactor : 1;
+  const magnitudeUnit = ampUnit === 'none' ? 'a.u.' : `${ampLabel}/THz`;
+  const freqYUnit = freqLinear ? (freqNormalized ? 'rel. peak' : magnitudeUnit) : 'dB'; // on the Y min / Y max fields
+  const freqAxisLabel = freqLinear ? `Magnitude (${freqYUnit})` : `dB (${freqNormalized ? 'rel. peak' : 'a.u.'})`;
   let freqTickFormatter = (v) => v.toFixed(2);
-  if (freqLinear) {
-    // Absolute: same scientific format as the time-domain axis. Normalized (0 to 1): plain decimals.
-    freqTickFormatter = displayMode === 'normalized' ? makeStepTickFormatter(freqYTicks) : makeAmpTickFormatter('none');
-  }
+  if (freqLinear) freqTickFormatter = freqNormalized ? makeStepTickFormatter(freqYTicks) : makeAmpTickFormatter(ampUnit, freqYTicks);
 
   return (
     <div className="min-h-full w-full bg-[#f7f6f3] text-slate-800" style={{ fontFamily: 'Inter, system-ui, sans-serif' }}>
@@ -2132,12 +2118,12 @@ export default function THzAnalyzer() {
                     label={{ value: 'Frequency (THz)', position: 'insideBottom', offset: -5, fill: '#334155', fontSize: 11 }} />
                   <YAxis domain={validDomain(freqYDomain) || freqYFullDomain} ticks={freqYTicks} allowDataOverflow stroke="#334155" tick={{ fontSize: 11 }} width={freqLinear ? 72 : 56}
                     tickFormatter={freqTickFormatter}
-                    label={{ value: `${freqLinear ? 'Magnitude' : 'dB'} (${freqLevelLabel})`, angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
+                    label={{ value: freqAxisLabel, angle: -90, position: 'insideLeft', fill: '#334155', fontSize: 11 }} />
                   <Tooltip cursor={false} content={(
                     <OverlayTooltip
                       series={visible.map((d) => ({ id: d.id, name: d.name, color: d.color, points: d.freqChartData }))}
                       valueKey={freqLinear ? 'lin' : 'y'}
-                      formatValue={(v) => (freqLinear ? formatSig6(v) : fmtTip(v, 'db'))}
+                      formatValue={(v) => (freqLinear ? formatSig6(v * freqFactor) : fmtTip(v, 'db'))}
                       formatLabel={(l) => fmtTipLabel(l, 'THz')}
                     />
                   )} />
@@ -2175,16 +2161,16 @@ export default function THzAnalyzer() {
               <label className="space-y-1">
                 <span className="text-slate-900 block">Y min ({freqYUnit})</span>
                 <NumberRangeField
-                  value={roundDisp((validDomain(freqYDomain) || freqYFullDomain)[0])}
-                  onCommit={(v) => setFreqYDomain([v, (validDomain(freqYDomain) || freqYFullDomain)[1]])}
+                  value={roundDisp((validDomain(freqYDomain) || freqYFullDomain)[0] * freqFactor)}
+                  onCommit={(v) => setFreqYDomain([v / freqFactor, (validDomain(freqYDomain) || freqYFullDomain)[1]])}
                   className="w-full bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800"
                 />
               </label>
               <label className="space-y-1">
                 <span className="text-slate-900 block">Y max ({freqYUnit})</span>
                 <NumberRangeField
-                  value={roundDisp((validDomain(freqYDomain) || freqYFullDomain)[1])}
-                  onCommit={(v) => setFreqYDomain([(validDomain(freqYDomain) || freqYFullDomain)[0], v])}
+                  value={roundDisp((validDomain(freqYDomain) || freqYFullDomain)[1] * freqFactor)}
+                  onCommit={(v) => setFreqYDomain([(validDomain(freqYDomain) || freqYFullDomain)[0], v / freqFactor])}
                   className="w-full bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800"
                 />
               </label>
