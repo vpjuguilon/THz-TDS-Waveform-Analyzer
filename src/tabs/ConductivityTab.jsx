@@ -277,6 +277,7 @@ function ConductivityPlot({ card, app, view, signConvention }) {
   const fileName = fileNameOf(card.name, 'conductivity');
   const legend = [
     { name: `${card.name} σ₁`, color: card.lineColor }, { name: `${card.name} σ₂`, color: SIGMA2_COLOR },
+    ...(card.showMagCheck ? [{ name: 'magnitude-only', color: MAGNITUDE_COLOR }] : []),
     ...(card.fit ? [{ name: 'Drude fit', color: FIT_COLOR }] : []),
   ];
   const curve = (id, y, name, color, width, dash) => ({ id, y, name, color, width, dash, points: card.points });
