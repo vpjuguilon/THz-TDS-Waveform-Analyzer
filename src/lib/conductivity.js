@@ -1,18 +1,13 @@
 // Thin-film conductivity from THz transmission (Conductivity tab).
-// Physics sign convention: fields ~ e^{-iωt}, so a Drude metal has σ2 > 0. The FFT used here
-// (mathjs, kernel e^{-iωt} with t as the sample index) returns the complex conjugate of that
-// convention, so the measured ratio is conjugated before the formulas are applied.
+// Physics sign convention: fields ~ e^{-iωt}, so a Drude metal has σ2 > 0. Spectra are computed with
+// the kernel e^{-i2πft}, like numpy's FFT, which gives the complex conjugate of that convention, so the
+// measured ratio is conjugated before the formulas are applied.
 
-import * as math from 'mathjs';
-import { resampleOnCommonGrid } from './traces.js';
-import { nextPow2, toDB, WATER_VAPOR_LINES } from './spectrum.js';
-import { unwrapPhase } from './transfer.js';
+import { WATER_VAPOR_LINES, fourierSum, nextPow2, pulseIndex, timeAxis, toDB } from './spectrum.js';
+import { ascendingTrace, resampleOnCommonGrid } from './traces.js';
+import { complexDivide, continuousPhase } from './transfer.js';
 import { UNIT_TO_PS } from './units.js';
 
-// Thin-film (Tinkham) analysis of sample/reference transmission, main pulse only.
-// Physics sign convention: fields ~ e^{-iωt}, so a Drude metal has σ2 > 0. The FFT used here
-// (mathjs, kernel e^{-iωt} with t as the sample index) returns the complex conjugate of that
-// convention, so the measured ratio is conjugated before the formulas are applied.
 export const Z0_OHM = 376.730313668; // impedance of free space
 
 export const C_UM_PER_PS = 299.792458; // speed of light in µm/ps
@@ -27,164 +22,179 @@ export const SUBSTRATE_PRESETS = [
   { label: 'Fused silica (≈1.95)', n: 1.95 },
 ];
 
-// Tukey (tapered cosine) window, same definition as scipy.signal.windows.tukey(M, alpha).
-export function tukeyWindow(M, alpha) {
-  const w = new Array(M).fill(1);
-  if (M < 2 || !(alpha > 0)) return w;
-  const edge = (alpha * (M - 1)) / 2;
-  for (let i = 0; i < M; i++) {
-    if (i < edge) w[i] = 0.5 * (1 + Math.cos(Math.PI * (i / edge - 1)));
-    else if (i > M - 1 - edge) w[i] = 0.5 * (1 + Math.cos(Math.PI * ((M - 1 - i) / edge - 1)));
-  }
-  return w;
+// Tukey (tapered cosine) window at position u, from 0 (start) to 1 (end of the window). Same shape as
+// scipy.signal.windows.tukey(M, alpha) at u = i / (M - 1).
+export function tukeyWeight(u, alpha) {
+  if (u < 0 || u > 1) return 0;
+  const edge = Math.min(u, 1 - u);
+  return alpha > 0 && edge < alpha / 2 ? 0.5 * (1 - Math.cos((2 * Math.PI * edge) / alpha)) : 1;
 }
 
-// Best lag (in samples, sub-sample via parabolic refinement) maximizing the normalized
-// correlation between a[segStart..segEnd) and b shifted by that lag (b later = positive lag).
-// sign = -1 looks for an inverted copy (e.g. the substrate echo behind a metal film).
+// Lag (in samples, refined by a parabola) at which b[i + lag] matches a[segStart..segEnd) best, i.e. the
+// peak of their cross-correlation. sign = -1 looks for an inverted copy. The lag is chosen by the plain
+// product, not the normalised one: a normalised correlation ignores amplitude, so a substrate echo, which
+// is a weak but perfect copy of the pulse, could win over the pulse itself. `corr` reports how good the
+// match is (1 = identical shape), `strength` how strong.
 export function bestLag(a, b, segStart, segEnd, lagMin, lagMax, sign = 1) {
-  let aa = 0;
-  for (let i = segStart; i < segEnd; i++) aa += a[i] * a[i];
-  const corrAt = (lag) => {
-    let ab = 0, bb = 0;
-    for (let i = segStart; i < segEnd; i++) {
-      const j = i + lag;
-      if (j < 0 || j >= b.length) return -Infinity;
-      ab += a[i] * b[j]; bb += b[j] * b[j];
-    }
-    return bb > 0 && aa > 0 ? (sign * ab) / Math.sqrt(aa * bb) : -Infinity;
+  const productAt = (lag) => {
+    if (segStart + lag < 0 || segEnd + lag > b.length) return -Infinity;
+    let sum = 0;
+    for (let i = segStart; i < segEnd; i++) sum += a[i] * b[i + lag];
+    return sign * sum;
   };
-  let best = -Infinity, bestL = null;
+  let strength = -Infinity;
+  let best = null;
   for (let lag = lagMin; lag <= lagMax; lag++) {
-    const c = corrAt(lag);
-    if (c > best) { best = c; bestL = lag; }
+    const p = productAt(lag);
+    if (p > strength) { strength = p; best = lag; }
   }
-  if (bestL == null) return null;
-  const yl = corrAt(bestL - 1), yr = corrAt(bestL + 1);
-  let frac = 0;
-  if (Number.isFinite(yl) && Number.isFinite(yr)) {
-    const d = yl - 2 * best + yr;
-    if (d < 0) frac = Math.max(-1, Math.min(1, (0.5 * (yl - yr)) / d));
+  if (best === null) return null;
+
+  const left = productAt(best - 1);
+  const right = productAt(best + 1);
+  const curvature = left - 2 * strength + right;
+  const refine = Number.isFinite(curvature) && curvature < 0 ? Math.max(-1, Math.min(1, (0.5 * (left - right)) / curvature)) : 0;
+  let aa = 0;
+  let bb = 0;
+  for (let i = segStart; i < segEnd; i++) { aa += a[i] * a[i]; bb += b[i + best] * b[i + best]; }
+  return { lag: best + refine, corr: aa > 0 && bb > 0 ? strength / Math.sqrt(aa * bb) : 0, strength };
+}
+
+// A trace as evenly spaced samples with times in ps.
+function evenTrace({ time, amplitude }, timeUnit) {
+  const t = ascendingTrace(time, amplitude);
+  const { start, dt } = timeAxis(t.time, timeUnit);
+  return { start, dt, values: t.amplitude, end: start + (t.amplitude.length - 1) * dt };
+}
+
+// Subtracts the average of the samples before time `until`, where there is no signal yet.
+function removeBaseline(trace, until) {
+  const count = Math.max(0, Math.min(trace.values.length, Math.ceil((until - trace.start) / trace.dt)));
+  if (count < 5) return trace;
+  const mean = trace.values.slice(0, count).reduce((a, b) => a + b, 0) / count;
+  return { ...trace, values: trace.values.map((v) => v - mean) };
+}
+
+// Delay of the sample pulse after the reference pulse (ps), by cross-correlating the ±3 ps around the
+// reference pulse. If the two scans have different time grids, both are read off one shared grid by
+// linear interpolation; this is only used to find the delay, never for the spectra.
+function pulseDelay(reference, sample, pulseTime) {
+  const dt = Math.min(reference.dt, sample.dt);
+  const around = Math.round(3 / dt);
+  const earliest = Math.round(5 / dt);
+  const latest = Math.round(30 / dt);
+  const read = (trace, t) => {
+    const x = (t - trace.start) / trace.dt;
+    const i = Math.max(0, Math.min(trace.values.length - 2, Math.floor(x + 1e-6)));
+    return x < -1e-6 || x > trace.values.length - 1 + 1e-6 ? 0 : trace.values[i] + (x - i) * (trace.values[i + 1] - trace.values[i]);
+  };
+  const first = -(around + earliest);
+  const times = Array.from({ length: 2 * around + earliest + latest + 1 }, (_, i) => pulseTime + (first + i) * dt);
+  const a = times.map((t) => read(reference, t));
+  const b = times.map((t) => read(sample, t));
+  const found = bestLag(a, b, earliest, earliest + 2 * around, -earliest, latest);
+  return found && { delay: found.lag * dt, corr: found.corr };
+}
+
+// Spectrum of the part of a trace inside a Tukey window that starts `before` ps ahead of time `centre`
+// and ends `after` ps behind it.
+function windowedSpectrum(trace, centre, { before, after, alpha }, freqs) {
+  const first = Math.max(0, Math.ceil((centre - before - trace.start) / trace.dt));
+  const last = Math.min(trace.values.length - 1, Math.floor((centre + after - trace.start) / trace.dt));
+  const start = trace.start + first * trace.dt;
+  const values = [];
+  for (let i = first; i <= last; i++) {
+    const t = trace.start + i * trace.dt;
+    values.push(trace.values[i] * tukeyWeight((t - (centre - before)) / (before + after), alpha));
   }
-  return { lag: bestL + frac, corr: best };
+  return fourierSum(values, start, trace.dt, freqs);
+}
+
+// Sheet conductance G (S) from a transmission T whose substrate delay (ps) is known.
+// Substrate reference: G = (1+n)/Z0 · (e^{iωΔt}/T − 1). Air reference: G = (4n/(n+1) · e^{iωΔt}/T − (1+n))/Z0.
+function sheetConductance(f, tRe, tIm, delay, n, refType) {
+  const abs2 = tRe * tRe + tIm * tIm;
+  const c = Math.cos(2 * Math.PI * f * delay);
+  const s = Math.sin(2 * Math.PI * f * delay);
+  const qRe = (c * tRe + s * tIm) / abs2; // e^{iωΔt}/T
+  const qIm = (s * tRe - c * tIm) / abs2;
+  const gain = refType === 'air' ? (4 * n) / (n + 1) : 1 + n;
+  return { g1: (gain * qRe - (1 + n)) / Z0_OHM, g2: (gain * qIm) / Z0_OHM, magnitudeOnly: (gain / Math.sqrt(abs2) - (1 + n)) / Z0_OHM };
 }
 
 // Returns sheet conductance G = σ1 + iσ2 (in S) per frequency, plus transmission and diagnostics.
 // Method (matches the reference analysis notebook):
-//   1. Both traces on one uniform time grid (shared time origin, so phase = relative delay).
-//   2. Pre-pulse baseline removed from each trace.
-//   3. Main-pulse delay Δt of sample vs reference measured by cross-correlation.
-//   4. Each trace windowed around its OWN pulse with a Tukey window of the same length
+//   1. Pre-pulse baseline removed from each trace.
+//   2. Main-pulse delay Δt of sample vs reference measured by cross-correlation.
+//   3. Each trace windowed around its OWN pulse with a Tukey window of the same length
 //      (the sample window is shifted by Δt), excluding the substrate echo.
-//   5. T = S/R; the substrate delay is removed with e^{iωΔt}, using the measured Δt
-//      (delayMode 'measured', default) or (n−1)L/c from nominal values ('nominal').
+//   4. Both spectra evaluated at the same frequencies from the traces' own time stamps (fourierSum), so
+//      the scans may start at different times or use different steps. The phase of T = S/R is the delay.
+//   5. The substrate delay is removed with e^{iωΔt}, using the measured Δt (delayMode 'measured',
+//      default) or (n−1)L/c from nominal values ('nominal').
 //      Measured is robust to errors in n and L, which otherwise create a spurious Im G that
-//      grows linearly with frequency. It assumes the film adds no delay of its own (true for
-//      metallic films with nearly real G); for films with large σ2 use 'nominal' with accurate n, L.
+//      grows linearly with frequency. It also removes the film's own phase shift, so σ2 comes out near
+//      zero whatever the film; σ1 of metal films is hardly affected.
 //   6. Magnitude-only G (ignores phase) as a cross-check, and water-masked band averages.
 // refType 'substrate': reference is the bare substrate (Δt ≈ (n−1)ΔL/c for a thickness mismatch).
 // refType 'air':       reference is an empty beam path (Δt ≈ (n−1)L/c).
 export function extractConductivity(p) {
-  const { sample, reference, refType, nSub, subThicknessUm, deltaLUm, zeroPadFactor, timeUnit, shadeThresholdDB } = p;
+  const { refType, nSub: n, subThicknessUm, deltaLUm, zeroPadFactor, timeUnit, shadeThresholdDB } = p;
   const delayMode = p.delayMode === 'nominal' ? 'nominal' : 'measured';
-  const winBefore = Number.isFinite(p.winBeforePs) && p.winBeforePs > 0 ? p.winBeforePs : 3.5;
-  const winAfter = Number.isFinite(p.winAfterPs) && p.winAfterPs > 0 ? p.winAfterPs : 8;
-  const alpha = Number.isFinite(p.tukeyAlpha) ? p.tukeyAlpha : 0.3;
+  const window = {
+    before: p.winBeforePs > 0 ? p.winBeforePs : 3.5,
+    after: p.winAfterPs > 0 ? p.winAfterPs : 8,
+    alpha: Number.isFinite(p.tukeyAlpha) ? p.tukeyAlpha : 0.3,
+  };
   const band = [Number.isFinite(p.bandLo) ? p.bandLo : 0.3, Number.isFinite(p.bandHi) ? p.bandHi : 1.0];
-  if (!(nSub >= 1)) return { error: 'Enter a substrate refractive index ≥ 1.' };
+  if (!(n >= 1)) return { error: 'Enter a substrate refractive index ≥ 1.' };
   if (refType === 'air' && delayMode === 'nominal' && !(subThicknessUm > 0)) return { error: 'Nominal delay correction with an air reference needs the substrate thickness.' };
 
-  const rs = resampleOnCommonGrid(sample, reference);
-  if (!rs) return { error: 'Sample and reference do not overlap enough in time.' };
-  const { grid } = rs;
-  const N = grid.length;
-  const toPs = UNIT_TO_PS[timeUnit] ?? 1;
-  const dtPs = (grid[1] - grid[0]) * toPs;
-  const nb = Math.round(winBefore / dtPs), na = Math.round(winAfter / dtPs);
-  const M = nb + na;
+  let reference = evenTrace(p.reference, timeUnit);
+  let sample = evenTrace(p.sample, timeUnit);
+  if (Math.min(reference.end, sample.end) - Math.max(reference.start, sample.start) < 16 * reference.dt) return { error: 'Sample and reference do not overlap enough in time.' };
 
-  // Reference pulse position, then baseline from before the reference window.
-  let refPk = 0;
-  for (let i = 1; i < N; i++) if (Math.abs(rs.yb[i]) > Math.abs(rs.yb[refPk])) refPk = i;
-  const refStart = refPk - nb;
-  if (refStart < 0 || refPk + na > N) return { error: 'The window extends beyond the reference data — reduce "window before/after".' };
-  const baseline = (y, upTo) => {
-    const k = Math.max(0, Math.min(upTo, N));
-    if (k < 5) return 0;
-    let acc = 0;
-    for (let i = 0; i < k; i++) acc += y[i];
-    return acc / k;
-  };
-  const ref = rs.yb.map((v) => v - baseline(rs.yb, refStart));
-  const samRaw = rs.ya.map((v) => v - baseline(rs.ya, refStart));
+  const average = reference.values.reduce((a, b) => a + b, 0) / reference.values.length;
+  const pulseTime = reference.start + pulseIndex(reference.values.map((v) => v - average)) * reference.dt;
+  const fits = (trace, centre) => centre - window.before > trace.start - trace.dt / 2 && centre + window.after < trace.end + trace.dt / 2;
+  if (!fits(reference, pulseTime)) return { error: 'The window extends beyond the reference data — reduce "window before/after".' };
+  reference = removeBaseline(reference, pulseTime - window.before);
+  sample = removeBaseline(sample, pulseTime - window.before);
 
-  // Measured main-pulse delay (sample later = positive), correlating within the reference window.
-  const seg0 = Math.max(0, refPk - Math.round(3 / dtPs)), seg1 = Math.min(N, refPk + Math.round(3 / dtPs));
-  const lagMax = Math.max(1, Math.min(N - seg1, Math.round(30 / dtPs)));
-  const lagMin = -Math.min(seg0, Math.round(5 / dtPs));
-  const d = bestLag(ref, samRaw, seg0, seg1, lagMin, lagMax);
-  if (!d) return { error: 'Could not measure the sample delay.' };
-  const delayPs = d.lag * dtPs;
+  const found = pulseDelay(reference, sample, pulseTime);
+  if (!found) return { error: 'Could not measure the sample delay.' };
+  const { delay: delayPs, corr: delayCorr } = found;
+  if (!fits(sample, pulseTime + delayPs)) return { error: 'The window extends beyond the sample data — reduce "window before/after".' };
 
-  // Same-length Tukey windows, each centered on its own pulse.
-  const samStart = Math.round(refPk + d.lag) - nb;
-  if (samStart < 0 || samStart + M > N) return { error: 'The window extends beyond the sample data — reduce "window before/after".' };
-  const sam = samRaw; // baseline already removed
-  const tw = tukeyWindow(M, alpha);
-  const P = nextPow2(N * Math.max(1, zeroPadFactor || 1));
-  const bufR = new Array(P).fill(0), bufS = new Array(P).fill(0);
-  for (let i = 0; i < M; i++) {
-    bufR[refStart + i] = ref[refStart + i] * tw[i];
-    bufS[samStart + i] = sam[samStart + i] * tw[i];
-  }
-  const R = math.fft(bufR), S = math.fft(bufS);
-  const half = Math.floor(P / 2);
-  const rMag = new Array(half);
-  for (let k = 0; k < half; k++) rMag[k] = Math.hypot(R[k].re, R[k].im);
-  const refDB = toDB(rMag);
-  const refPeakDB = Math.max(...refDB.slice(1));
-  const thr = Number.isFinite(shadeThresholdDB) ? shadeThresholdDB : 20;
+  // Same frequency spacing as a zero-padded FFT of the reference scan.
+  const spacing = 1 / (nextPow2(reference.values.length * Math.max(1, zeroPadFactor || 1)) * reference.dt);
+  const highest = 1 / (2 * Math.max(reference.dt, sample.dt));
+  const freqs = Array.from({ length: Math.ceil(highest / spacing) - 1 }, (_, i) => (i + 1) * spacing);
+  const R = windowedSpectrum(reference, pulseTime, window, freqs);
+  const S = windowedSpectrum(sample, pulseTime + delayPs, window, freqs);
+  const refDB = toDB(R.re.map((re, i) => Math.hypot(re, R.im[i])));
+  const refPeakDB = refDB.reduce((a, b) => Math.max(a, b), -Infinity);
+  const threshold = refPeakDB - (Number.isFinite(shadeThresholdDB) ? shadeThresholdDB : 20);
 
-  const n = nSub;
-  const nominalTau = ((n - 1) * (refType === 'air' ? subThicknessUm : (Number.isFinite(deltaLUm) ? deltaLUm : 0))) / C_UM_PER_PS;
-  const tau = delayMode === 'measured' ? delayPs : nominalTau;
+  const nominalDelay = ((n - 1) * (refType === 'air' ? subThicknessUm : (Number.isFinite(deltaLUm) ? deltaLUm : 0))) / C_UM_PER_PS;
+  const tauUsedPs = delayMode === 'measured' ? delayPs : nominalDelay;
 
-  const out = { freqs: [], Tre: [], Tim: [], Tmag: [], Tphase: [], sig1: [], sig2: [], sigMag: [], unreliable: [] };
-  for (let k = 1; k < half; k++) {
-    const f = k / (P * dtPs);
-    const rr = R[k].re, ri = R[k].im, sr = S[k].re, si = S[k].im;
-    const den = rr * rr + ri * ri;
-    if (!(den > 0)) continue;
-    // FFT ratio, conjugated into the e^{-iωt} physics convention.
-    const tRe = (sr * rr + si * ri) / den;
-    const tIm = -((si * rr - sr * ri) / den);
-    const tMag2 = tRe * tRe + tIm * tIm;
-    if (!(tMag2 > 0)) continue;
-    const invRe = tRe / tMag2, invIm = -tIm / tMag2; // 1/T
-    const phi = 2 * Math.PI * f * tau;
-    const eRe = Math.cos(phi), eIm = Math.sin(phi);
-    const qRe = eRe * invRe - eIm * invIm; // e^{iωΔt}/T
-    const qIm = eRe * invIm + eIm * invRe;
-    const tAbs = Math.sqrt(tMag2);
-    let s1, s2, sm;
-    if (refType === 'air') {
-      const a = (4 * n) / (n + 1);
-      s1 = (a * qRe - (1 + n)) / Z0_OHM;
-      s2 = (a * qIm) / Z0_OHM;
-      sm = (a / tAbs - (1 + n)) / Z0_OHM;
-    } else {
-      s1 = ((1 + n) * (qRe - 1)) / Z0_OHM;
-      s2 = ((1 + n) * qIm) / Z0_OHM;
-      sm = ((1 + n) * (1 / tAbs - 1)) / Z0_OHM;
-    }
+  const out = { freqs: [], Tre: [], Tim: [], Tmag: [], sig1: [], sig2: [], sigMag: [], unreliable: [] };
+  const strength = [];
+  freqs.forEach((f, k) => {
+    const t = complexDivide(S.re[k], S.im[k], R.re[k], R.im[k]);
+    const tRe = t.re;
+    const tIm = -t.im; // into the e^{-iωt} physics convention
+    if (!(tRe * tRe + tIm * tIm > 0)) return;
+    const { g1, g2, magnitudeOnly } = sheetConductance(f, tRe, tIm, tauUsedPs, n, refType);
     out.freqs.push(f);
-    out.Tre.push(tRe); out.Tim.push(tIm); out.Tmag.push(tAbs);
-    out.Tphase.push(Math.atan2(tIm, tRe));
-    out.sig1.push(s1); out.sig2.push(s2); out.sigMag.push(sm);
-    out.unreliable.push(refDB[k] < refPeakDB - thr);
-  }
+    out.Tre.push(tRe); out.Tim.push(tIm); out.Tmag.push(Math.hypot(tRe, tIm));
+    out.sig1.push(g1); out.sig2.push(g2); out.sigMag.push(magnitudeOnly);
+    out.unreliable.push(refDB[k] < threshold);
+    strength.push(10 ** ((refDB[k] - refPeakDB) / 20));
+  });
   if (out.freqs.length < 4) return { error: 'Not enough frequency points — widen the window.' };
-  out.Tphase = unwrapPhase(out.Tphase);
+  out.Tphase = continuousPhase(out.freqs, out.Tre, out.Tim.map((v) => -v), delayPs, strength).map((v) => -v);
 
   // Band averages (mean ± sd), water-vapor lines masked (±0.02 THz), unreliable bins excluded.
   const inBand = out.freqs.map((f, i) => f >= band[0] && f <= band[1] && !out.unreliable[i]
@@ -199,26 +209,30 @@ export function extractConductivity(p) {
   out.bandStats = { band, sig1: stats(out.sig1), sig2: stats(out.sig2), sigMag: stats(out.sigMag) };
 
   out.delayPs = delayPs;
-  out.delayCorr = d.corr;
-  out.tauUsedPs = tau;
+  out.delayCorr = delayCorr;
+  out.tauUsedPs = tauUsedPs;
   out.delayMode = delayMode;
-  out.window = { before: nb * dtPs, after: na * dtPs };
+  out.window = window;
   if (refType === 'air' && subThicknessUm > 0) out.impliedN = 1 + (C_UM_PER_PS * delayPs) / subThicknessUm;
   if (refType === 'substrate' && n > 1) out.impliedDeltaLUm = (C_UM_PER_PS * delayPs) / (n - 1);
 
   // Air reference: substrate echo in the sample gives n and d independently of the nominal values:
   // Δt = (n−1)d/c and τ_echo = 2nd/c (the echo is often inverted behind a metal film).
   if (refType === 'air' && delayPs > 0) {
-    const sPk = Math.round(refPk + d.lag);
-    const e0 = Math.max(0, sPk - Math.round(2 / dtPs)), e1 = Math.min(N, sPk + Math.round(3 / dtPs));
-    const eMin = Math.round(Math.max(winAfter * 0.5, 3) / dtPs), eMax = Math.min(N - e1, Math.round(40 / dtPs));
-    if (eMax > eMin) {
-      const cands = [1, -1].map((sg) => ({ sg, r: bestLag(samRaw, samRaw, e0, e1, eMin, eMax, sg) })).filter((c) => c.r);
-      if (cands.length) {
-        const bestE = cands.reduce((a, b) => (b.r.corr > a.r.corr ? b : a));
-        const echoPs = bestE.r.lag * dtPs;
-        const A = (C_UM_PER_PS * echoPs) / 2, B = C_UM_PER_PS * delayPs; // n·d and (n−1)·d in µm
-        if (A > B && B > 0) out.echo = { spacingPs: echoPs, corr: bestE.r.corr, sign: bestE.sg, n: A / (A - B), dUm: A - B };
+    const { dt, start, values } = sample;
+    const pulseAt = Math.round((pulseTime + delayPs - start) / dt);
+    const from = Math.max(0, pulseAt - Math.round(2 / dt));
+    const to = Math.min(values.length, pulseAt + Math.round(3 / dt));
+    const nearest = Math.round(Math.max(window.after * 0.5, 3) / dt);
+    const furthest = Math.min(values.length - to, Math.round(40 / dt));
+    if (furthest > nearest) {
+      const candidates = [1, -1].map((sign) => ({ sign, ...bestLag(values, values, from, to, nearest, furthest, sign) })).filter((c) => c.strength > 0);
+      if (candidates.length) {
+        const echo = candidates.reduce((a, b) => (b.strength > a.strength ? b : a));
+        const spacingPs = echo.lag * dt;
+        const A = (C_UM_PER_PS * spacingPs) / 2; // n·d in µm
+        const B = C_UM_PER_PS * delayPs; // (n−1)·d in µm
+        if (A > B && B > 0) out.echo = { spacingPs, corr: echo.corr, sign: echo.sign, n: A / (A - B), dUm: A - B };
       }
     }
   }

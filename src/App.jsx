@@ -3438,7 +3438,11 @@ export default function THzAnalyzer() {
                             </tr>
                           </tbody>
                         </table>
-                        <p className="text-xs text-slate-500 mt-1">Quality checks for metallic films: σ₂ ≈ 0, flat σ₁, and σ₁ agreeing with the magnitude-only value. A σ₂ that grows linearly with frequency means a leftover delay error.</p>
+                        <p className="text-xs text-slate-500 mt-1">
+                          {card.delayMode === 'measured'
+                            ? 'Quality checks for metallic films: a flat σ₁, and a measured delay that makes sense for your substrate. σ₂ is no check here: this mode removes the film’s own phase shift along with the delay, so σ₂ comes out near zero for any film.'
+                            : 'Quality checks for metallic films: a flat σ₁ that agrees with the magnitude-only value. A σ₂ that grows linearly with frequency means a leftover delay error.'}
+                        </p>
                       </div>
                     );
                   })()}
