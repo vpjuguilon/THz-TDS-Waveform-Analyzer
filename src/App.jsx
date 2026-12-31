@@ -2606,7 +2606,7 @@ export default function THzAnalyzer() {
           onClick={() => setActiveTab('convolution')}
           className={`text-sm px-4 py-2 rounded-t border border-b-0 -mb-px transition ${activeTab === 'convolution' ? 'bg-white border-slate-400 text-slate-900 font-medium' : 'border-transparent text-slate-600 hover:text-slate-900'}`}
         >
-          Conv / Deconv
+          Convolution
         </button>
         <button
           onClick={() => setActiveTab('arithmetic')}
