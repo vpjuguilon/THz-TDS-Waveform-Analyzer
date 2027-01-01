@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { analyzeTrace, computeFFT, computeNoiseFloorDB, findPeakIndex, windowWeights } from '../src/lib/spectrum.js';
+import { analyzeTrace, computeFFT, computeNoiseFloorDB, findPeakIndex, fromDB, linearLimit, marginOfLimit, windowWeights } from '../src/lib/spectrum.js';
 import { estimateDt } from '../src/lib/traces.js';
 import { PEAK_THZ, PULSE_PEAK, addNoise, closeTo, gaussian, humidAir, makeTrace, mean, nearestIndex, pulse, pulseSpectrum, timeGrid, transmittedTrace } from './signals.js';
 
@@ -105,6 +105,33 @@ test('-10 dB bandwidth of a known pulse, in dry and humid air, at any zero-paddi
       assert.ok(closeTo(bw.lo, 0.1945, 0.015) && closeTo(bw.hi, 2.1996, 0.015), `humidity ${humidity}, ${zeroPadFactor}x: ${bw.lo}-${bw.hi}`);
     }
   }
+});
+
+test('on the linear scale, the band ends at the chosen percentage of the peak', () => {
+  for (const percent of [70, 50, 10]) {
+    const { bw } = analyze(pulseAt(20), { zeroPadFactor: 8 }, { marginDB: marginOfLimit('peak', percent) });
+    for (const edge of [bw.lo, bw.hi]) {
+      const reached = (100 * pulseSpectrum(edge)) / pulseSpectrum(PEAK_THZ); // from the exact spectrum
+      assert.ok(closeTo(reached, percent, 0.01 * percent), `${percent}%: ${reached}% at ${edge} THz`);
+    }
+  }
+});
+
+test('a limit reads the same on both scales, and impossible ones are refused', () => {
+  for (const [mode, marginDB, limit] of [['peak', 20, 10], ['peak', 6.0206, 50], ['peak', 0, 100], ['noise', 20, 10], ['noise', 6.0206, 2], ['noise', 0, 1]]) {
+    assert.ok(closeTo(linearLimit(mode, marginDB), limit, 1e-4), `${mode}, ${marginDB} dB`);
+    assert.ok(closeTo(marginOfLimit(mode, limit), marginDB, 1e-4), `${mode}, ${limit}`);
+  }
+  for (const [mode, limit] of [['peak', 101], ['peak', 0], ['peak', -5], ['noise', 0.9], ['noise', 0], ['noise', -2]]) assert.equal(marginOfLimit(mode, limit), null);
+});
+
+test('noise floor and dynamic range as magnitude and ratio', () => {
+  const sigma = 1e-3;
+  const seeds = Array.from({ length: 50 }, (_, i) => 3000 + i);
+  const results = seeds.map((seed) => analyze(addNoise(pulseAt(20), sigma, seed)));
+  const floor = sigma * 0.05 * Math.sqrt(time.length); // σ · Δt · √N
+  assert.ok(closeTo(mean(results.map((r) => fromDB(r.noiseFloorDB))) / floor, 1, 0.03));
+  assert.ok(closeTo(mean(results.map((r) => fromDB(r.snrDB))) / (pulseSpectrum(PEAK_THZ) / floor), 1, 0.05));
 });
 
 test('bandwidth above the noise floor ends where the signal meets the threshold', () => {

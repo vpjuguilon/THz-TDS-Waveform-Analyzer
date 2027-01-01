@@ -106,12 +106,13 @@ The settings apply to all datasets, so results are directly comparable.
 | Window | Tapers the trace towards both ends before the FFT. The window is centered on the pulse, so the pulse is not attenuated, wherever it lies in the scan. |
 | Zero-pad | Evaluates the spectrum on a finer frequency grid. This smooths the curves but adds no resolution, which is set by the length of the scan. |
 | Noise floor | The signal-free part of the trace, at its start or its end, and the fraction of the trace that it covers. Verify in the plot that it contains no pulse, echo, or ringing. |
-| Bandwidth | The band edges lie where the spectrum falls a chosen number of dB below the peak, or to within a chosen number of dB of the noise floor. |
-| Scale | **Log (dB)** or **Linear**. On the linear scale, absolute magnitudes follow the amplitude unit (for example, µV/THz). |
+| Bandwidth | The band edges lie where the spectrum falls to a chosen limit, set relative to the peak or to the noise floor. On the linear scale, the limit is a percentage of the peak or a multiple of the noise floor. On the log scale, it is given in dB. The default of 31.6% equals 10 dB below the peak, and 50% yields the full width at half maximum. |
+| Scale | **Linear** (default) or **Log (dB)**. The bandwidth limit, the noise floor, and the dynamic range are given on the same scale as the plot. On the linear scale, absolute magnitudes follow the amplitude unit (for example, µV/THz). |
 | Normalization | **To own peak** sets the peak of every spectrum to 0 dB (or 1), for comparison of spectral shapes. |
 | Water-vapor lines | Marks 14 strong absorption lines of humid air between 0.557 and 1.867 THz. |
 
-Changing the scale or the normalization restores the automatic Y range of the spectrum. The frequency range is kept.
+Changing the scale or the normalization restores the automatic Y range of the spectrum. The frequency range is kept, and the
+bandwidth does not change.
 
 ### Snapshots
 
@@ -127,8 +128,8 @@ Click a column title to sort.
 | Peak-to-peak | Largest minus smallest amplitude of the whole trace. |
 | Peak (THz) | Frequency of the spectral maximum. |
 | Bandwidth | Lower edge, upper edge, and width in THz. |
-| Noise floor (dB) | RMS level of the noise alone in the spectrum. |
-| SNR / DR (dB) | Spectral peak minus noise floor, i.e. the dynamic range. |
+| Noise floor | RMS level of the noise alone in the spectrum, as a magnitude or in dB. It is an absolute value, even if the spectra are normalized. |
+| SNR / DR | The dynamic range: spectral peak relative to the noise floor, as a ratio or in dB. A ratio of 10 equals 20 dB. |
 
 A dash indicates that the value cannot be determined, for instance the noise floor of data without noise.
 
@@ -239,7 +240,8 @@ independently of the values entered.
 image about 2,470 pixels wide. A legend is added to the image. SVG files can be edited in Illustrator or Inkscape.
 
 **CSV** files with several datasets share one x column. Each dataset is interpolated onto it and left blank where it has
-no data. The FFT file covers the displayed frequency range and follows the **Scale** setting but not the normalization.
+no data. The FFT file covers the displayed frequency range. It contains magnitudes on the linear scale and dB on the log
+scale, and it is not normalized.
 
 ## 10. Sessions
 
@@ -316,6 +318,9 @@ lines occur in groups up to about 0.15 THz wide, so they do not terminate the ba
 Because the criterion is a width in THz rather than a number of bins, zero-padding does not change the result. The edge is
 interpolated between the two bins around the crossing.
 
+The threshold is stored as a margin in dB (`marginDB`). A limit of p percent of the peak corresponds to 20·log₁₀(100/p) dB
+below it, and a limit of k times the noise floor to 20·log₁₀(k) dB above it (`marginOfLimit`).
+
 ## 15. Noise floor and dynamic range
 
 White noise with standard deviation σ produces a spectrum with an RMS magnitude of
@@ -326,7 +331,7 @@ where wₙ are the window weights over the whole trace. σ is the standard devia
 formulation avoids two errors: comparing the spectrum of a short segment with that of the full trace, and averaging in
 decibels instead of in power. Together, these once overestimated the dynamic range by about 9 dB.
 
-The dynamic range is the spectral peak minus this floor.
+The dynamic range is the spectral peak divided by this floor, or their difference in dB.
 
 ## 16. Saturation fit and fluence
 
@@ -444,9 +449,9 @@ JSON, `version: 3`:
 
 Datasets and cards receive new ids when a file is loaded, so references are stored as positions.
 
-Earlier files can be loaded as well. Version 3 introduced the linear scale. In files from before version 3, a selected dB
-range for absolute spectra is discarded, because spectra are now multiplied by the time step and the range would no longer
-apply.
+Earlier files can be loaded as well. Version 3 introduced the linear scale, so files from before version 3 open on the log
+scale. A dB range selected for absolute spectra in such a file is discarded, because spectra are now multiplied by the time
+step and the range would no longer apply.
 
 ## 23. Performance
 
@@ -473,7 +478,10 @@ transform, films on substrates with their echo, noise of known strength, and hum
 
 ## 26. Comparison with results from 2026
 
-Several calculations were corrected in January 2027. When comparing with earlier results, note the following:
+Spectra, and the FFT files exported from them, are linear by default since January 2027. For values in dB as before, set
+**Scale** to **Log (dB)**.
+
+Several calculations were corrected at the same time. When comparing with earlier results, note the following:
 
 | Result | Difference |
 |---|---|

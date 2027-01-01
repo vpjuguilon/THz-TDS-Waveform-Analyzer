@@ -117,6 +117,9 @@ export function toDB(mags) {
   return mags.map((m) => 20 * Math.log10(Math.max(m, floor)));
 }
 
+// Ratio of amplitudes that a level in dB stands for.
+export const fromDB = (db) => 10 ** (db / 20);
+
 // ---------- peak ----------
 
 // Strongest bin at or above `minFreq`.
@@ -152,6 +155,16 @@ export function interpCrossing(f1, m1, f2, m2, target) {
   if (m2 === m1) return f1;
   const t = (target - m1) / (m2 - m1);
   return f1 + t * (f2 - f1);
+}
+
+// The margin that sets the bandwidth limit is kept in dB. On the linear scale it is given as a percentage of
+// the peak (mode 'peak') or as a multiple of the noise floor (mode 'noise').
+export const linearLimit = (mode, marginDB) => (mode === 'peak' ? 100 * fromDB(-marginDB) : fromDB(marginDB));
+
+// The same in reverse. Null for a limit that makes no sense: above the peak, or below the noise floor.
+export function marginOfLimit(mode, limit) {
+  const ratio = mode === 'peak' ? 100 / limit : limit;
+  return ratio >= 1 && Number.isFinite(ratio) ? 20 * Math.log10(ratio) : null;
 }
 
 const CONFIRM_THZ = 0.2; // a band edge must be confirmed over this much of the spectrum beyond it ...

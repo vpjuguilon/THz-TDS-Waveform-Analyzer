@@ -64,7 +64,7 @@ export const DEFAULT_SETTINGS = {
   noiseFraction: 0.2,
   bandwidthMode: 'peak', // dB below the peak, or 'noise': dB above the noise floor
   marginDB: 10,
-  freqScale: 'db', // or 'linear'
+  freqScale: 'linear', // or 'db'
   displayMode: 'absolute', // or 'normalized': to each dataset's own peak
   showWaterVapor: false,
 };

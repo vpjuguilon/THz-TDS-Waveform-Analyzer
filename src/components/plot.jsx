@@ -6,13 +6,13 @@
 // A curve is { id, name, color, points: [{ x, … }], y, width, dash }, where `y` names the value to plot
 // (default 'y').
 
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   CartesianGrid, Customized, Legend, Line, LineChart, ReferenceArea, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
 import { Camera, Download, Move, RotateCcw, ZoomIn } from 'lucide-react';
 import { niceTicks, validDomain } from '../lib/axis.js';
-import { FIELD, SmallButton } from './controls.jsx';
+import { FIELD, NumberField, SmallButton } from './controls.jsx';
 
 export const AXIS = { stroke: '#334155', tick: { fontSize: 11 } };
 export const LABEL = { fill: '#334155', fontSize: 11 };
@@ -33,25 +33,6 @@ export function usePlot(id, view = {}, setView, { autoX, autoY, minX = -Infinity
   };
 }
 
-// Number field that keeps its own text while the person types. Tied directly to the number, it would
-// wipe unfinished input such as "-" or "5." on every keystroke. It passes on only finished numbers, and
-// picks up changes from outside (a zoom, a reset) without disturbing what is being typed.
-// `value` comes rounded to 6 significant digits.
-function NumberRangeField({ value, onCommit, className }) {
-  const textOf = (v) => (Number.isFinite(v) ? String(v) : '');
-  const [text, setText] = useState(() => textOf(value));
-  useEffect(() => {
-    const unchanged = text.trim() !== '' && Number(Number(text).toPrecision(6)) === value;
-    if (!unchanged) setText(textOf(value));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-  const type = (e) => {
-    setText(e.target.value);
-    if (e.target.value !== '' && Number.isFinite(Number(e.target.value))) onCommit(Number(e.target.value));
-  };
-  return <input type="number" step="any" value={text} onChange={type} className={className} />;
-}
-
 // `yFactor` converts plotted values to the unit on screen (e.g. volts to µV).
 export function RangeFields({ plot, xUnit, yUnit, yFactor = 1, className = 'mb-2', fieldClass = FIELD }) {
   const { x, y, set } = plot;
@@ -66,7 +47,7 @@ export function RangeFields({ plot, xUnit, yUnit, yFactor = 1, className = 'mb-2
       {fields.map(([label, value, commit], i) => (
         <label key={i} className="space-y-1">
           <span className="text-slate-900 block">{label}</span>
-          <NumberRangeField value={Number.isFinite(value) ? Number(value.toPrecision(6)) : value} onCommit={commit} className={fieldClass} />
+          <NumberField value={value} onCommit={commit} className={fieldClass} />
         </label>
       ))}
     </div>
