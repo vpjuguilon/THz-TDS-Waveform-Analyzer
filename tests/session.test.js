@@ -11,7 +11,7 @@ function example() {
   const chained = newConvolutionCard(1, { operation: 'convolve', sourceAId: ratio.id, sourceBId: datasets[0].id });
   return {
     name: 'run 12', datasets,
-    settings: { ...DEFAULT_SETTINGS, zeroPadFactor: 4, ampUnit: 'uV', freqScale: 'linear', marginDB: 12 },
+    settings: { ...DEFAULT_SETTINGS, zeroPadFactor: 4, ampUnit: 'uV', freqScale: 'db', marginDB: 12 },
     views: { time: { x: [1, 2], y: null, mode: 'pan' }, freq: { x: [0.2, 3], y: [0, 5] }, [ratio.id]: { x: [0, 1] } },
     snapshots: [{ id: 's', time: 0.05, entries: [{ id: datasets[0].id, name: 'reference', color: '#000000', value: 3e-6 }] }],
     power: { ...defaultPower(), xUnit: 'fluence', showFit: false, repRate: '1', spotDiameter: '150' },

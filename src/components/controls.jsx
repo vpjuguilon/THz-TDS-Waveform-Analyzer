@@ -1,5 +1,6 @@
 // Small pieces of interface shared by the tabs.
 
+import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { isHexColor } from '../lib/defaults.js';
 
@@ -78,6 +79,29 @@ export function LabelledInput({ label, title, value, onChange, placeholder }) {
       <input value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className={FIELD} />
     </label>
   );
+}
+
+// Number field that keeps its own text while the person types. Tied directly to the number, it would
+// wipe unfinished input such as "-" or "5." on every keystroke. It passes on only finished numbers, and
+// picks up changes from outside (a zoom, a reset) without disturbing what is being typed. If what was
+// typed is not in use once the person leaves the field, it shows the value that is. Numbers from outside
+// are shown with `digits` significant digits, small ones as 1.30635e-5.
+export function NumberField({ value, digits = 6, onCommit, className }) {
+  const round = (v) => Number(v.toPrecision(digits));
+  const textOf = (v) => (!Number.isFinite(v) ? '' : v !== 0 && Math.abs(v) < 1e-3 ? v.toExponential() : String(v));
+  const shown = Number.isFinite(value) ? round(value) : NaN;
+  const [text, setText] = useState(() => textOf(shown));
+  const showValue = () => {
+    const same = text.trim() !== '' && round(Number(text)) === shown;
+    if (!same) setText(textOf(shown));
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(showValue, [shown]);
+  const type = (e) => {
+    setText(e.target.value);
+    if (e.target.value !== '' && Number.isFinite(Number(e.target.value))) onCommit(Number(e.target.value));
+  };
+  return <input type="number" step="any" value={text} onChange={type} onBlur={showValue} className={className} />;
 }
 
 // Choice of a dataset or an earlier result, grouped as such.

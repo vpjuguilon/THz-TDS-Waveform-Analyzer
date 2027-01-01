@@ -42,6 +42,13 @@ export function formatSig6(x) {
   return a >= 1e-3 && a < 1e6 ? String(Number(x.toPrecision(6))) : x.toExponential(5);
 }
 
+// 3 significant figures, for values that aren't known any better.
+export function formatSig3(x) {
+  if (typeof x !== 'number' || !Number.isFinite(x)) return '—';
+  const a = Math.abs(x);
+  return x === 0 || (a >= 1e-3 && a < 1e6) ? String(Number(x.toPrecision(3))) : x.toExponential(2);
+}
+
 // A value with its error, both cut to two significant digits of the error: 30.50 ± 0.95.
 export function formatWithError(value, error) {
   if (!Number.isFinite(value)) return '—';

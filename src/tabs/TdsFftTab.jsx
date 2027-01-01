@@ -7,11 +7,11 @@ import { computeDbYDomain, paddedRange, validDomain } from '../lib/axis.js';
 import { createCache } from '../lib/cache.js';
 import { DEFAULT_FREQ_RANGE, isHexColor, makeId } from '../lib/defaults.js';
 import { exportCsvGrid } from '../lib/files.js';
-import { fmtTip, fmtTipLabel, formatAmp, formatSig6, indexToLetters, makeAmpTickFormatter, makeStepTickFormatter } from '../lib/format.js';
-import { WATER_VAPOR_LINES, analyzeTrace, computeFFT, toDB } from '../lib/spectrum.js';
+import { fmtTip, fmtTipLabel, formatAmp, formatSig3, formatSig6, indexToLetters, makeAmpTickFormatter, makeStepTickFormatter } from '../lib/format.js';
+import { WATER_VAPOR_LINES, analyzeTrace, computeFFT, fromDB, linearLimit, marginOfLimit, toDB } from '../lib/spectrum.js';
 import { buildLinGrid, interpolateSeries } from '../lib/traces.js';
 import { AMP_UNITS } from '../lib/units.js';
-import { CheckRow, ColorSwatch, FIELD, HEADING, HexField, MenuRow, PANEL, SidePanel } from '../components/controls.jsx';
+import { CheckRow, ColorSwatch, FIELD, HEADING, HexField, MenuRow, NumberField, PANEL, SidePanel } from '../components/controls.jsx';
 import { PlotCanvas, PlotToolbar, RangeFields, ResetLink, usePlot } from '../components/plot.jsx';
 import SnapshotTable from '../components/SnapshotTable.jsx';
 
@@ -169,6 +169,29 @@ function DatasetList({ datasets, setDatasets, addFiles }) {
   );
 }
 
+const LIMIT_LABELS = {
+  peak: { db: 'dB below peak', linear: '% of peak' },
+  noise: { db: 'dB above floor', linear: '× noise floor' },
+};
+
+// Where the band ends, in the terms of the scale in use. Switching the scale doesn't move the limit.
+function BandwidthLimit({ mode, marginDB, scale, onChange }) {
+  const linear = scale === 'linear';
+  const commit = (typed) => {
+    const margin = linear ? marginOfLimit(mode, typed) : typed;
+    if (margin !== null) onChange(margin);
+  };
+  return (
+    <label className="flex items-center justify-between gap-2">
+      <span className="text-slate-900">{LIMIT_LABELS[mode][scale]}</span>
+      <NumberField
+        value={linear ? linearLimit(mode, marginDB) : marginDB} digits={3} onCommit={commit}
+        className="w-16 bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800 text-right"
+      />
+    </label>
+  );
+}
+
 function SettingsPanels({ settings, change, changeAmpUnit, changeSpectrum }) {
   const { bandwidthMode, noiseFraction } = settings;
   return (
@@ -205,19 +228,13 @@ function SettingsPanels({ settings, change, changeAmpUnit, changeSpectrum }) {
             label="Definition" value={bandwidthMode} onChange={(mode) => change({ bandwidthMode: mode, marginDB: mode === 'peak' ? 10 : 6 })}
             options={[['peak', 'Relative to peak'], ['noise', 'Above noise floor']]}
           />
-          <label className="flex items-center justify-between gap-2">
-            <span className="text-slate-900">{bandwidthMode === 'peak' ? 'dB below peak' : 'dB above floor'}</span>
-            <input
-              type="number" value={settings.marginDB} onChange={(e) => change({ marginDB: Number(e.target.value) })}
-              className="w-16 bg-white border border-slate-500 rounded px-1.5 py-1 text-slate-800 text-right"
-            />
-          </label>
+          <BandwidthLimit mode={bandwidthMode} marginDB={settings.marginDB} scale={settings.freqScale} onChange={(marginDB) => change({ marginDB })} />
         </div>
       </SidePanel>
 
       <SidePanel title="Spectrum display">
         <div className="space-y-2 text-xs">
-          <MenuRow label="Scale" value={settings.freqScale} onChange={(freqScale) => changeSpectrum({ freqScale })} options={[['db', 'Log (dB)'], ['linear', 'Linear']]} />
+          <MenuRow label="Scale" value={settings.freqScale} onChange={(freqScale) => changeSpectrum({ freqScale })} options={[['linear', 'Linear'], ['db', 'Log (dB)']]} />
           <MenuRow label="Normalization" value={settings.displayMode} onChange={(displayMode) => changeSpectrum({ displayMode })} options={[['absolute', 'None (absolute)'], ['normalized', 'To own peak']]} />
           <CheckRow checked={settings.showWaterVapor} onChange={(showWaterVapor) => change({ showWaterVapor })} className="flex items-center gap-2 pt-1">
             <span className="text-slate-900">Show water-vapor absorption lines</span>
@@ -260,17 +277,26 @@ function SessionPanel({ session }) {
 
 // ---------- metrics ----------
 
-const METRICS = [
-  ['peakToPeak', 'Peak-to-peak', (d) => d.peakToPeak],
-  ['peakFreq', 'Peak (THz)', (d) => d.peakFreq],
-  ['bwWidth', 'Bandwidth', (d) => d.bw.width],
-  ['noiseFloorDB', 'Noise floor (dB)', (d) => d.noiseFloorDB],
-  ['snrDB', 'SNR / DR (dB)', (d) => d.snrDB],
-];
+// Columns as [key, title, value, text]. Noise floor and dynamic range follow the scale of the spectrum: a
+// magnitude in the unit of its axis and a plain ratio, or both in dB.
+function metricsColumns({ ampUnit, ampFactor, linear, magnitudeUnit }) {
+  return [
+    ['peakToPeak', `Peak-to-peak (${AMP_UNITS[ampUnit].label})`, (d) => d.peakToPeak, (v) => formatAmp(v, ampUnit)],
+    ['peakFreq', 'Peak (THz)', (d) => d.peakFreq, (v) => fixed(v)],
+    ['bwWidth', 'Bandwidth', (d) => d.bw.width, (v, d) => `${fixed(d.bw.lo)}–${fixed(d.bw.hi)} (${fixed(v)})`],
+    ...(linear ? [
+      ['noiseFloorDB', `Noise floor (${magnitudeUnit})`, (d) => fromDB(d.noiseFloorDB) * ampFactor || NaN, formatSig3], // 0 means there is no noise: a dash, as in dB
+      ['snrDB', 'SNR / DR (ratio)', (d) => fromDB(d.snrDB), formatSig3],
+    ] : [
+      ['noiseFloorDB', 'Noise floor (dB)', (d) => d.noiseFloorDB, (v) => fixed(v, 1)],
+      ['snrDB', 'SNR / DR (dB)', (d) => d.snrDB, (v) => fixed(v, 1)],
+    ]),
+  ];
+}
 
-function MetricsTable({ results, ampUnit, sort, setSort }) {
+function MetricsTable({ results, columns, sort, setSort }) {
   const rows = [...results];
-  const valueOf = METRICS.find(([key]) => key === sort.key)?.[2];
+  const valueOf = columns.find(([key]) => key === sort.key)?.[2];
   if (valueOf) {
     rows.sort((a, b) => {
       const [va, vb] = [valueOf(a), valueOf(b)];
@@ -280,6 +306,7 @@ function MetricsTable({ results, ampUnit, sort, setSort }) {
   }
   const toggle = (key) => setSort({ key, dir: sort.key === key && sort.dir === 'desc' ? 'asc' : 'desc' });
   const arrow = (key) => (sort.key === key ? (sort.dir === 'asc' ? ' ▲' : ' ▼') : '');
+  const pad = (i) => (i < columns.length - 1 ? 'pr-4' : '');
   return (
     <div className={`${PANEL} overflow-x-auto`}>
       <p className={`${HEADING} mb-3`}>Metrics</p>
@@ -290,12 +317,9 @@ function MetricsTable({ results, ampUnit, sort, setSort }) {
           <thead>
             <tr className="text-slate-600 border-b border-slate-400">
               <th className="text-left font-normal py-2 pr-4">Dataset</th>
-              {METRICS.map(([key, title], i) => (
-                <th
-                  key={key} onClick={() => toggle(key)}
-                  className={`text-right font-normal py-2 ${i < METRICS.length - 1 ? 'pr-4' : ''} cursor-pointer select-none hover:text-slate-900`}
-                >
-                  {title}{key === 'peakToPeak' && ` (${AMP_UNITS[ampUnit].label})`}{arrow(key)}
+              {columns.map(([key, title], i) => (
+                <th key={key} onClick={() => toggle(key)} className={`text-right font-normal py-2 ${pad(i)} cursor-pointer select-none hover:text-slate-900`}>
+                  {title}{arrow(key)}
                 </th>
               ))}
             </tr>
@@ -307,11 +331,7 @@ function MetricsTable({ results, ampUnit, sort, setSort }) {
                   <span className="w-2.5 h-2.5 rounded-full inline-block" style={{ backgroundColor: d.color }} />
                   {d.name}
                 </td>
-                <td className="text-right pr-4 font-mono">{formatAmp(d.peakToPeak, ampUnit)}</td>
-                <td className="text-right pr-4 font-mono">{fixed(d.peakFreq)}</td>
-                <td className="text-right pr-4 font-mono">{fixed(d.bw.lo)}–{fixed(d.bw.hi)} ({fixed(d.bw.width)})</td>
-                <td className="text-right pr-4 font-mono">{fixed(d.noiseFloorDB, 1)}</td>
-                <td className="text-right font-mono">{fixed(d.snrDB, 1)}</td>
+                {columns.map(([key, , value, text], i) => <td key={key} className={`text-right ${pad(i)} font-mono`}>{text(value(d), d)}</td>)}
               </tr>
             ))}
           </tbody>
@@ -389,7 +409,7 @@ export default function TdsFftTab({ app, settings, changeSettings, changeAmpUnit
   const exportFftCsv = () => {
     if (!datasets.length) { addError('No datasets loaded to export.'); return; }
     exportCsvGrid(
-      ['Frequency (THz)', ...datasets.map((d) => `${d.name} (${linear ? `magnitude, ${magnitudeUnit}` : 'dB'})`)],
+      ['Frequency (THz)', ...datasets.map((d) => `${d.name} (${linear ? magnitudeUnit : 'dB'})`)],
       buildLinGrid(freqPlot.x[0], freqPlot.x[1], 2000),
       datasets.map((d) => {
         const { freqs, mags } = computeFFT(d.time, d.amplitude, processing);
@@ -471,7 +491,7 @@ export default function TdsFftTab({ app, settings, changeSettings, changeAmpUnit
           <ResetLink plot={freqPlot} className="mt-2" />
         </div>
 
-        <MetricsTable results={results} ampUnit={ampUnit} sort={sort} setSort={setSort} />
+        <MetricsTable results={results} columns={metricsColumns({ ampUnit, ampFactor, linear, magnitudeUnit })} sort={sort} setSort={setSort} />
       </div>
     </div>
   );
